@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-only
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using PocketPerf.Desktop.Protocol;
+
+namespace PocketPerf.Desktop.Services;
+
+/// <summary>
+/// Renders minimalist white Bento publication-grade PNG benchmark reports (single-session or A/B comparison).
+/// </summary>
+public static class ReportRenderer
+{
+    public static void RenderPng(RecordedSession sessionA, RecordedSession? sessionB, string outputPngPath)
+    {
+        const int W = 1600;
+        const int H = 980;
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            var bg = new SolidColorBrush(Color.FromRgb(245, 247, 250));
+            var card = new SolidColorBrush(Colors.White);
+            var border = new Pen(new SolidColorBrush(Color.FromRgb(229, 233, 240)), 1.5);
+            var ink = new SolidColorBrush(Color.FromRgb(15, 23, 42));
+            var muted = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            var blue = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+            var amber = new SolidColorBrush(Color.FromRgb(217, 119, 6));
+            var rose = new SolidColorBrush(Color.FromRgb(225, 29, 72));
+            var green = new SolidColorBrush(Color.FromRgb(22, 163, 74));
+            var tfBold = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+            var tfMono = new Typeface(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+
+            dc.DrawRectangle(bg, null, new Rect(0, 0, W, H));
+
+            string title = sessionB == null
+                ? $"PocketPerf 性能测试报告  ·  {sessionA.Summary.Label}"
+                : $"PocketPerf A/B 性能对比报告  ·  [A] {sessionA.Summary.Label}  vs  [B] {sessionB.Summary.Label}";
+            dc.DrawText(Txt(title, 26, ink, tfBold), new Point(40, 28));
+
+            string sub = $"设备: {sessionA.Summary.DeviceModel}   |   应用: {(string.IsNullOrEmpty(sessionA.Summary.Pkg) ? "-" : sessionA.Summary.Pkg)}   |   时长: {sessionA.Summary.DurationSec}s   |   {DateTime.Now:yyyy-MM-dd HH:mm}";
+            dc.DrawText(Txt(sub, 14, muted, tfMono), new Point(40, 68));
+
+            var a = sessionA.Summary;
+            var b = sessionB?.Summary;
+            var kpis = new (string Label, string ValA, string? ValB, string? Delta, Brush Accent)[]
+            {
+                ("平均帧率 (Avg FPS)", $"{a.AvgFps:F1}", b == null ? null : $"{b.AvgFps:F1}", DeltaStr(a.AvgFps, b?.AvgFps, "fps"), blue),
+                ("1% Low 帧率", $"{a.Fps1Low:F1}", b == null ? null : $"{b.Fps1Low:F1}", DeltaStr(a.Fps1Low, b?.Fps1Low, "fps"), amber),
+                ("平均功耗 (Avg W)", $"{a.AvgPowerW:F2} W", b == null ? null : $"{b.AvgPowerW:F2} W", DeltaStr(a.AvgPowerW, b?.AvgPowerW, "W"), rose),
+                ("能效比 (FPS/W)", $"{a.FpsPerWatt:F2}", b == null ? null : $"{b.FpsPerWatt:F2}", DeltaStr(a.FpsPerWatt, b?.FpsPerWatt, ""), green),
+                ("峰值 SoC 温度", $"{a.PeakSocTempC:F1} °C", b == null ? null : $"{b.PeakSocTempC:F1} °C", DeltaStr(a.PeakSocTempC, b?.PeakSocTempC, "°C"), rose),
+                ("卡顿率 (Jank)", $"{a.JankRatePct:F2}%", b == null ? null : $"{b.JankRatePct:F2}%", DeltaStr(a.JankRatePct, b?.JankRatePct, "%"), amber),
+            };
+
+            double cardW = (W - 80 - 5 * 14) / 6.0;
+            for (int i = 0; i < kpis.Length; i++)
+            {
+                double x = 40 + i * (cardW + 14);
+                var rect = new Rect(x, 108, cardW, 126);
+                dc.DrawRoundedRectangle(card, border, rect, 14, 14);
+                dc.DrawText(Txt(kpis[i].Label, 13, muted, tfBold), new Point(x + 18, 124));
+                dc.DrawText(Txt(kpis[i].ValA, 28, kpis[i].Accent, tfMono), new Point(x + 18, 150));
+                if (kpis[i].ValB != null)
+                {
+                    dc.DrawText(Txt($"B: {kpis[i].ValB}  ({kpis[i].Delta})", 12.5, muted, tfMono), new Point(x + 18, 194));
+                }
+            }
+
+            DrawStaticChart(dc, new Rect(40, 260, W - 80, 320),
+                "帧率曲线 (FPS)", "FPS", 0, Math.Max(65, Math.Ceiling(Math.Max(a.MaxFps, b?.MaxFps ?? 0) / 30.0) * 30.0),
+                sessionA.Samples.Select(s => s.Fps).ToList(), Color.FromRgb(37, 99, 235), $"[A] {a.Label}",
+                sessionB?.Samples.Select(s => s.Fps).ToList(), Color.FromRgb(217, 119, 6), b != null ? $"[B] {b.Label}" : null);
+
+            double maxW = Math.Max(15, Math.Ceiling(Math.Max(a.PeakPowerW, b?.PeakPowerW ?? 0) / 5.0) * 5.0 + 2);
+            DrawStaticChart(dc, new Rect(40, 606, W - 80, 320),
+                "整机功耗曲线 (W)", "W", 0, maxW,
+                sessionA.Samples.Select(s => s.Power.SystemW).ToList(), Color.FromRgb(225, 29, 72), $"[A] {a.Label} 功耗",
+                sessionB?.Samples.Select(s => s.Power.SystemW).ToList(), Color.FromRgb(22, 163, 74), b != null ? $"[B] {b.Label} 功耗" : null);
+
+            dc.DrawText(Txt("Generated by PocketPerf · 掌机性能台", 12, muted, tfMono), new Point(40, H - 32));
+        }
+
+        var rtb = new RenderTargetBitmap(W, H, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(outputPngPath);
+        enc.Save(fs);
+    }
+
+    private static void DrawStaticChart(
+        DrawingContext dc, Rect bounds, string title, string unit, double yMin, double yMax,
+        List<double> seriesA, Color colorA, string labelA,
+        List<double>? seriesB, Color colorB, string? labelB)
+    {
+        var card = new SolidColorBrush(Colors.White);
+        var border = new Pen(new SolidColorBrush(Color.FromRgb(229, 233, 240)), 1.5);
+        var grid = new Pen(new SolidColorBrush(Color.FromRgb(226, 232, 240)), 1) { DashStyle = DashStyles.Dot };
+        var muted = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+        var ink = new SolidColorBrush(Color.FromRgb(15, 23, 42));
+        var tfBold = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+        var tfMono = new Typeface(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+
+        dc.DrawRoundedRectangle(card, border, bounds, 14, 14);
+        dc.DrawText(Txt(title, 15, ink, tfBold), new Point(bounds.Left + 20, bounds.Top + 14));
+        dc.DrawText(Txt($"━━ {labelA}", 13, new SolidColorBrush(colorA), tfMono), new Point(bounds.Right - 460, bounds.Top + 15));
+        if (labelB != null)
+        {
+            dc.DrawText(Txt($"┅┅ {labelB}", 13, new SolidColorBrush(colorB), tfMono), new Point(bounds.Right - 220, bounds.Top + 15));
+        }
+
+        var plot = new Rect(bounds.Left + 62, bounds.Top + 46, bounds.Width - 84, bounds.Height - 68);
+        for (int i = 0; i <= 4; i++)
+        {
+            double f = i / 4.0;
+            double y = plot.Bottom - f * plot.Height;
+            dc.DrawLine(grid, new Point(plot.Left, y), new Point(plot.Right, y));
+            var lbl = Txt($"{yMin + f * (yMax - yMin):F0}{unit}", 11, muted, tfMono);
+            dc.DrawText(lbl, new Point(plot.Left - lbl.Width - 8, y - lbl.Height / 2));
+        }
+
+        int maxN = Math.Max(seriesA.Count, seriesB?.Count ?? 0);
+        if (maxN < 2) return;
+
+        DrawPolyline(dc, plot, seriesA, maxN, yMin, yMax, colorA, dashed: false);
+        if (seriesB != null && seriesB.Count >= 2)
+        {
+            DrawPolyline(dc, plot, seriesB, maxN, yMin, yMax, colorB, dashed: true);
+        }
+    }
+
+    private static void DrawPolyline(DrawingContext dc, Rect plot, List<double> vals, int maxN, double yMin, double yMax, Color color, bool dashed)
+    {
+        if (vals.Count < 2) return;
+        var geo = new StreamGeometry();
+        using (var ctx = geo.Open())
+        {
+            for (int i = 0; i < vals.Count; i++)
+            {
+                double x = plot.Left + (i / (double)Math.Max(1, maxN - 1)) * plot.Width;
+                double norm = Math.Clamp((vals[i] - yMin) / Math.Max(0.1, yMax - yMin), 0, 1);
+                double y = plot.Bottom - norm * plot.Height;
+                if (i == 0) ctx.BeginFigure(new Point(x, y), false, false);
+                else ctx.LineTo(new Point(x, y), true, true);
+            }
+        }
+        geo.Freeze();
+        var pen = new Pen(new SolidColorBrush(color), dashed ? 2.2 : 2.6);
+        if (dashed) pen.DashStyle = new DashStyle(new[] { 6.0, 4.0 }, 0);
+        dc.DrawGeometry(null, pen, geo);
+    }
+
+    private static string? DeltaStr(double a, double? b, string unit)
+    {
+        if (b == null) return null;
+        double diff = b.Value - a;
+        return $"{(diff >= 0 ? "+" : "")}{diff:F1}{unit}";
+    }
+
+    private static FormattedText Txt(string text, double size, Brush brush, Typeface tf) =>
+        new(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, tf, size, brush, 1.0);
+}

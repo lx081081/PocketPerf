@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import com.pocketperf.daemon.AutoTdpEngine;
+import com.pocketperf.daemon.DaemonMain;
+import com.pocketperf.daemon.FpsCollector;
+import com.pocketperf.daemon.SessionRecorder;
+import com.pocketperf.daemon.SysfsReader;
+import com.pocketperf.daemon.TuningController;
+import com.pocketperf.protocol.JsonUtil;
+import com.pocketperf.protocol.Models;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Pure JVM unit tests for PocketPerf core algorithms, protocol serialization, FPS/Jank math,
+ * power calculation, fan curve interpolation, and Auto-TDP closed-loop transitions.
+ */
+public final class PocketPerfCoreTest {
+
+    private static int passed = 0;
+
+    private static void assertTrue(boolean cond, String msg) {
+        if (!cond) throw new AssertionError("FAIL: " + msg);
+        passed++;
+    }
+
+    private static void assertEquals(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("FAIL: " + msg + " | expected=" + expected + " actual=" + actual);
+        }
+        passed++;
+    }
+
+    private static void assertNear(double expected, double actual, double eps, String msg) {
+        if (Math.abs(expected - actual) > eps) {
+            throw new AssertionError("FAIL: " + msg + " | expected=" + expected + " actual=" + actual);
+        }
+        passed++;
+    }
+
+    public static void main(String[] args) {
+        testJsonRoundTrip();
+        testFanCurveInterpolation();
+        testPowerNormalization();
+        testAndroid16BlastLayerPicking();
+        testFpsOnePercentLowAndJank();
+        testAutoTdpClosedLoop();
+        testThermalCruiseClosedLoop();
+        testGuardRaceAndPresetIsolation();
+        testSessionSummary();
+        testPinAuthSecurity();
+        System.out.println("PocketPerfCoreTest: ALL " + passed + " assertions PASSED.");
+    }
+
+    private static void testJsonRoundTrip() {
+        Map<String, Object> m = JsonUtil.obj();
+        m.put("str", "hello \"world\"\nline2");
+        m.put("int", 27183);
+        m.put("double", 119.85);
+        m.put("bool", true);
+        m.put("nullv", null);
+        m.put("arr", Arrays.asList(1, 2, 3));
+        String json = JsonUtil.stringify(m);
+        assertTrue(!json.contains("\n"), "JSON must be single-line JSONL");
+
+        Map<String, Object> back = JsonUtil.parseObject(json);
+        assertEquals("hello \"world\"\nline2", JsonUtil.str(back, "str", ""), "escaped string round-trip");
+        assertEquals(27183, JsonUtil.numInt(back, "int", 0), "int round-trip");
+        assertNear(119.85, JsonUtil.numDouble(back, "double", 0), 0.01, "double round-trip");
+        assertEquals(true, JsonUtil.bool(back, "bool", false), "bool round-trip");
+        assertEquals(3, JsonUtil.list(back, "arr").size(), "array round-trip");
+    }
+
+    private static void testFanCurveInterpolation() {
+        List<Models.FanPoint> curve = Arrays.asList(
+                new Models.FanPoint(40, 0),
+                new Models.FanPoint(60, 50),
+                new Models.FanPoint(80, 100)
+        );
+        assertEquals(0, Models.evaluateFanCurve(curve, 30.0), "below min temp");
+        assertEquals(25, Models.evaluateFanCurve(curve, 50.0), "midpoint 50C");
+        assertEquals(75, Models.evaluateFanCurve(curve, 70.0), "midpoint 70C");
+        assertEquals(100, Models.evaluateFanCurve(curve, 90.0), "above max temp");
+
+        // Skin-linked fan drive: when SoC=70C and skin=49C, skinEquiv=79C > 70C so fan ramps early!
+        double eff = Models.FanConfig.computeEffectiveFanTemp(70.0, 49.0);
+        assertNear(79.0, eff, 0.01, "skin-linked effective fan temp");
+        double effCoolSkin = Models.FanConfig.computeEffectiveFanTemp(70.0, 38.0);
+        assertNear(70.0, effCoolSkin, 0.01, "cool skin falls back to SoC temp");
+    }
+
+    private static void testPowerNormalization() {
+        // Discharging on battery: 4.10V * 2.00A = 8.20W, 4000mAh left -> 120 min
+        Models.PowerTelemetry p1 = SysfsReader.computePower(
+                "Discharging", 50,
+                4_100_000L, -2_000_000L,
+                4_000_000L, 8_000_000L,
+                false, 0, 0, 0.0);
+        assertNear(8.20, p1.systemW, 0.05, "battery discharge watts");
+        assertEquals(-2000, p1.batteryMa, "negative mA when discharging");
+        assertEquals(120, p1.estMinutes, "estimated runtime minutes");
+        assertEquals("battery", p1.source, "battery source");
+
+        // Fit 8E real capture: status=Full, USB PD 9.065V * 0.553A = 5.01W, bat trickle +0.092A (+0.40W charging)
+        Models.PowerTelemetry p2 = SysfsReader.computePower(
+                "Full", 100,
+                4_347_644L, 92_165L,
+                8_431_000L, 8_431_000L,
+                true, 9_065_000L, 553_000L, 0.0);
+        assertNear(4.61, p2.systemW, 0.08, "USB bypass net system watts");
+        assertEquals("usb_bypass", p2.source, "usb_bypass source");
+
+        // Regression 1 (Fit 8E 0W bug): tiny bypass battery current (-6714 uA = -6.7mA) MUST NOT be misread as 6.7A (29W)!
+        Models.PowerTelemetry p3 = SysfsReader.computePower(
+                "Full", 100,
+                4_334_993L, -6_714L,
+                8_431_000L, 8_431_000L,
+                true, 9_012_000L, 637_000L, 0.0);
+        assertNear(5.77, p3.systemW, 0.08, "small uA bypass current must not blow up by 1000x or clamp to 0W");
+        assertNear(0.03, p3.batteryW, 0.02, "6.7mA battery power is 0.03W, not 29W");
+
+        // Regression 2 (Fit 8E load3): battery actively discharging (-1.239A = -5.30W) to assist USB PD (8.54W)
+        Models.PowerTelemetry p4 = SysfsReader.computePower(
+                "Full", 100,
+                4_279_524L, -1_239_051L,
+                8_431_000L, 8_431_000L,
+                true, 8_966_000L, 953_000L, 0.0);
+        assertNear(13.84, p4.systemW, 0.10, "USB + battery discharge assist must add, not subtract");
+        assertEquals(-1239, p4.batteryMa, "signed negative mA when battery assists USB");
+
+        // Regression 3 (Fit 8E Sample 2): battery discharging (-500mA = -2.16W) > USB input (1.83W) -> 3.99W, NOT 0W!
+        Models.PowerTelemetry p5 = SysfsReader.computePower(
+                "Full", 100,
+                4_316_000L, -500_000L,
+                8_431_000L, 8_431_000L,
+                true, 8_800_000L, 208_000L, 0.0);
+        assertNear(3.99, p5.systemW, 0.10, "weak USB + stronger battery assist must never clamp to 0W");
+
+        // Regression 4: AYANEO bypass mode reports status="Not charging"
+        Models.PowerTelemetry p6 = SysfsReader.computePower(
+                "Not charging", 80,
+                4_050_000L, -3_000L,
+                6_700_000L, 8_431_000L,
+                true, 8_900_000L, 1_100_000L, 0.0);
+        assertEquals("usb_bypass", p6.source, "Not charging with USB online maps to usb_bypass");
+        assertNear(9.80, p6.systemW, 0.10, "Not charging bypass system watts");
+
+        // Regression 5: async ADC dip guard (USB temporarily dips slightly below stale bat charge)
+        Models.PowerTelemetry p7 = SysfsReader.computePowerDetailed(
+                "Full", 100, 4.34, 0.43, 1.87, 1.72, true,
+                8_431_000L, 8_431_000L, 0.0, 3.30);
+        assertTrue(p7.systemW > 1.0, "async buck dip must not slam display to 0.00W");
+    }
+
+    private static void testAndroid16BlastLayerPicking() {
+        String android16List =
+                "RequestedLayerState{Background for e1711f9 SurfaceView[com.hypergryph.endfield/com.u8.sdk.U8UnityContext]#1408 parentId=1406}\n"
+                + "RequestedLayerState{e1711f9 SurfaceView[com.hypergryph.endfield/com.u8.sdk.U8UnityContext](BLAST)#1407 parentId=1406}\n"
+                + "RequestedLayerState{Bounds for - com.hypergryph.endfield/com.u8.sdk.U8UnityContext#1405 parentId=1404}\n"
+                + "RequestedLayerState{e126641 com.hypergryph.endfield/com.u8.sdk.U8UnityContext#1284 parentId=1276}\n";
+        String chosen = FpsCollector.pickBestLayerFromList(android16List, "com.hypergryph.endfield");
+        assertEquals("e1711f9 SurfaceView[com.hypergryph.endfield/com.u8.sdk.U8UnityContext](BLAST)#1407",
+                chosen, "must pick BLAST layer over Background/Bounds layers");
+
+        // Legacy Android 14 bare layer format
+        String legacyList = "SurfaceView[org.yuzu.yuzu_emu/org.yuzu.yuzu_emu.activities.EmulationActivity](BLAST)#88\n";
+        assertEquals("SurfaceView[org.yuzu.yuzu_emu/org.yuzu.yuzu_emu.activities.EmulationActivity](BLAST)#88",
+                FpsCollector.pickBestLayerFromList(legacyList, "org.yuzu.yuzu_emu"),
+                "legacy bare layer format");
+    }
+
+    private static void testFpsOnePercentLowAndJank() {
+        // 99 frames at 16.67ms (60fps) + 1 hitch at 50.0ms -> 1% Low should be ~20 FPS
+        List<Double> fts = new ArrayList<>();
+        for (int i = 0; i < 99; i++) fts.add(16.67);
+        fts.add(50.0);
+        double low1 = FpsCollector.computeOnePercentLowFps(fts);
+        assertNear(20.0, low1, 0.5, "1% Low FPS at P99=50ms");
+
+        FpsCollector.FrameWindowStats st = FpsCollector.computeWindowStats(fts, fts, fts, false);
+        assertNear(58.8, st.fps, 0.5, "average FPS");
+        assertTrue(st.tickFrameTimesMs.size() <= 24, "downsampled tick frame times <= 24");
+
+        Deque<Double> prev3 = new ArrayDeque<>(Arrays.asList(16.7, 16.7, 16.7));
+        assertTrue(!FpsCollector.isJank(33.0, prev3, false), "33ms is not PerfDog Jank");
+        assertTrue(FpsCollector.isJank(90.0, prev3, false), "90ms is Jank");
+        assertTrue(!FpsCollector.isJank(90.0, prev3, true), "90ms is not BigJank");
+        assertTrue(FpsCollector.isJank(140.0, prev3, true), "140ms is BigJank");
+    }
+
+    private static void testAutoTdpClosedLoop() {
+        Models.DeviceCaps caps = new Models.DeviceCaps();
+        Models.CpuClusterInfo c0 = new Models.CpuClusterInfo();
+        c0.id = 0;
+        c0.availableFreqsKhz = Arrays.asList(500000, 1000000, 1500000, 2000000, 2500000, 3000000);
+        Models.CpuClusterInfo c1 = new Models.CpuClusterInfo();
+        c1.id = 1;
+        c1.availableFreqsKhz = Arrays.asList(1000000, 1800000, 2600000, 3400000, 4200000);
+        caps.cpuClusters.add(c0);
+        caps.cpuClusters.add(c1);
+        caps.gpu.available = true;
+        caps.gpu.availableFreqsHz = Arrays.asList(200_000_000L, 400_000_000L, 600_000_000L, 800_000_000L, 1_000_000_000L);
+
+        AutoTdpEngine engine = new AutoTdpEngine();
+        engine.configureBounds(caps, null, null);
+
+        Models.AutoTdpConfig cfg = new Models.AutoTdpConfig();
+        cfg.enabled = true;
+        cfg.targetFps = 60;
+        cfg.aggressiveness = "efficient";
+        cfg.maxTempC = 82;
+
+        // 1. Static screen must NEVER boost
+        Models.TelemetrySample staticSample = makeSample(0.0, 0.0, 10.0, 10.0, 50.0, 4.0, true);
+        AutoTdpEngine.StepDecision dStatic = engine.tick(cfg, staticSample);
+        assertEquals("idle_static", dStatic.status, "static screen guard");
+        assertTrue(!dStatic.changed, "static screen should not alter clocks");
+
+        // 2. GPU-bound frame drop (48 FPS, 92% GPU load) must boost GPU immediately
+        Models.TelemetrySample gpuDrop = makeSample(48.0, 20.8, 35.0, 92.0, 60.0, 9.0, false);
+        AutoTdpEngine.StepDecision dBoost = engine.tick(cfg, gpuDrop);
+        assertEquals("boost_gpu", dBoost.status, "GPU bottleneck targeted boost");
+        assertTrue(dBoost.changed, "GPU should step up");
+        int afterBoostGpu = dBoost.gpuMaxIdx;
+
+        // 3. Sustained stable 60 FPS with low load should eventually trim clocks downward
+        AutoTdpEngine.StepDecision lastTrim = null;
+        for (int i = 0; i < 12; i++) {
+            Models.TelemetrySample easy = makeSample(60.0, 16.6, 30.0, 40.0, 55.0, 6.0, false);
+            lastTrim = engine.tick(cfg, easy);
+            if ("stable_trim".equals(lastTrim.status)) break;
+        }
+        assertTrue(lastTrim != null && "stable_trim".equals(lastTrim.status), "should trim clocks under headroom");
+        assertTrue(lastTrim.gpuMaxIdx < afterBoostGpu, "GPU index trimmed below boosted level");
+
+        // 4. Thermal ceiling (85C >= 82C) must engage thermal_cap on sustained over-temp
+        Models.TelemetrySample hot = makeSample(60.0, 16.6, 55.0, 75.0, 85.0, 12.0, false);
+        AutoTdpEngine.StepDecision dHot = engine.tick(cfg, hot);
+        assertEquals("thermal_cap", dHot.status, "thermal ceiling protection");
+
+        // 5. Regression (Fit 8E Endfield Prime 1017MHz deadlock):
+        // After thermal_cap lowers CPU clusters, when GPU is already maxed at 88% load and FPS < target,
+        // Auto-TDP MUST NOT deadlock in boost_gpu — it must boost CPU clusters back up!
+        cfg.targetFps = 120;
+        cfg.maxTempC = 90;
+        Models.TelemetrySample gpuMaxedLowFps = makeSample(68.0, 14.7, 60.0, 88.0, 79.0, 15.0, false);
+        int primeBefore = dHot.clusterMaxIdx.get(1);
+        AutoTdpEngine.StepDecision lastRecover = dHot;
+        for (int i = 0; i < 6; i++) {
+            lastRecover = engine.tick(cfg, gpuMaxedLowFps);
+        }
+        assertTrue(lastRecover.clusterMaxIdx.get(1) > primeBefore,
+                "Prime cluster must recover upward even when GPU is already maxed at >=80% load");
+        assertTrue(lastRecover.gpuMaxIdx == caps.gpu.availableFreqsHz.size() - 1,
+                "GPU stays at ceiling while CPU assists");
+    }
+
+    private static void testThermalCruiseClosedLoop() {
+        // 1. Over temp (88C > 86+1) with heavy GPU (95%): must trim CPU first to protect GPU FPS
+        int[] r1 = TuningController.computeCruiseStep(88.5, 88.5, 84.0, 95.0, 18.0, 86, 17.0, 0, 5, 0, 4, false);
+        assertEquals(1, r1[0], "cruise trims CPU first when GPU is busy");
+        assertEquals(0, r1[1], "cruise keeps GPU untouched while CPU trim headroom exists");
+        assertEquals(1, r1[2], "action=trimming_cpu");
+
+        // 2. Over power (18.5W > 17+0.6) when CPU already at sweet-spot floor: steps GPU down 1 step
+        int[] r2 = TuningController.computeCruiseStep(85.0, 84.0, 84.0, 95.0, 18.5, 86, 17.0, 5, 5, 0, 4, false);
+        assertEquals(5, r2[0], "CPU stays at floor");
+        assertEquals(1, r2[1], "GPU steps down 1 when CPU cannot trim further");
+        assertEquals(2, r2[2], "action=trimming_gpu");
+
+        // 3. Cooled down (coolReady=true): must restore GPU FIRST before CPU!
+        int[] r3 = TuningController.computeCruiseStep(81.0, 80.0, 79.0, 85.0, 14.0, 86, 17.0, 3, 5, 2, 4, true);
+        assertEquals(3, r3[0], "CPU waits until GPU is restored");
+        assertEquals(1, r3[1], "GPU recovers first");
+        assertEquals(3, r3[2], "action=recovering");
+
+        // 4. Inside cruise band (85C, 16.5W): hold steady (0 jitter)
+        int[] r4 = TuningController.computeCruiseStep(85.0, 85.0, 83.0, 95.0, 16.5, 86, 17.0, 2, 5, 0, 4, false);
+        assertEquals(2, r4[0], "hold CPU steady inside cruise band");
+        assertEquals(0, r4[1], "hold GPU steady inside cruise band");
+        assertEquals(0, r4[2], "action=cruising");
+
+        // 5. Asymmetric per-cluster cruise: busy Prime C1 (65% load, 83C) must be PROTECTED while 6-core C0 (87.5C) trims independently!
+        int[] a1 = TuningController.computeAsymmetricCruiseStep(
+                88.0, 83.0, 95.0, 18.2, 86, 17.0,
+                new double[] { 87.5, 83.0 }, new double[] { 35.0, 65.0 }, new int[] { 6, 2 },
+                new int[] { 0, 0 }, new int[] { 4, 4 }, 0, 3, false);
+        assertEquals(1, a1[0], "asymmetric cruise trims 6-core C0 first");
+        assertEquals(0, a1[1], "asymmetric cruise protects busy Prime C1");
+        assertEquals(0, a1[2], "GPU untouched");
+
+        // 6. Asymmetric per-cluster cruise: when Prime C1 itself is much hotter (91C vs C0 81C), trim ONLY C1!
+        int[] a2 = TuningController.computeAsymmetricCruiseStep(
+                91.0, 83.0, 95.0, 17.5, 86, 17.0,
+                new double[] { 81.0, 91.0 }, new double[] { 30.0, 70.0 }, new int[] { 6, 2 },
+                new int[] { 1, 0 }, new int[] { 4, 4 }, 0, 3, false);
+        assertEquals(1, a2[0], "cooler C0 stays unchanged");
+        assertEquals(1, a2[1], "overheating C1 trims independently");
+
+        // 7. Asymmetric recovery: restores busiest trimmed CPU cluster (C1 65% > C0 30%) first once GPU is full
+        int[] a3 = TuningController.computeAsymmetricCruiseStep(
+                80.0, 78.0, 85.0, 14.0, 86, 17.0,
+                new double[] { 79.0, 80.0 }, new double[] { 30.0, 65.0 }, new int[] { 6, 2 },
+                new int[] { 2, 1 }, new int[] { 4, 4 }, 0, 3, true);
+        assertEquals(2, a3[0], "lighter C0 waits");
+        assertEquals(0, a3[1], "busier Prime C1 recovers first");
+        assertEquals(3, a3[3], "action=recovering");
+
+        // 8. Quadratic CMOS energy model marginal-cost monotonicity & voltage cliff detection
+        double mC0Low = TuningController.evalQuadraticMarginalWPer1Pct(2.00, 3.5328, 100.0, 0);
+        double mC0Cliff = TuningController.evalQuadraticMarginalWPer1Pct(3.3216, 3.5328, 100.0, 0);
+        assertTrue(mC0Cliff > mC0Low * 10.0, "C0 3.32GHz cliff marginal W/1% must be >10x higher than 2.0GHz Vmin");
+
+        double mC1Low = TuningController.evalQuadraticMarginalWPer1Pct(2.6496, 4.320, 100.0, 1);
+        double mC1Cliff = TuningController.evalQuadraticMarginalWPer1Pct(3.8016, 4.320, 100.0, 1);
+        assertTrue(mC1Cliff > mC1Low * 10.0, "C1 3.80GHz cliff marginal W/1% must be >10x higher than 2.65GHz Vmin");
+
+        double mGpuLow = TuningController.evalQuadraticMarginalWPer1Pct(0.660, 1.100, 100.0, 2);
+        double mGpuCliff = TuningController.evalQuadraticMarginalWPer1Pct(1.100, 1.100, 100.0, 2);
+        assertTrue(mGpuCliff > mGpuLow * 9.0, "GPU 1100MHz cliff marginal W/1% must be >9x higher than 660MHz Vmin");
+
+        // 9. Marginal Cruise protects full-load 99% GPU at 1050MHz (86.5C) and trims C0 first (prevents 967MHz 40fps drop)
+        int[] m1 = TuningController.computeMarginalCruiseStep(
+                89.5, 86.5, 99.0, 1050.0, 1100.0, 18.5, 88, 17.5,
+                new double[] { 85.0, 84.0 }, new double[] { 35.0, 65.0 },
+                new double[] { 2918.4, 3072.0 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 0, 0 }, new int[] { 4, 4 }, 0, 4, false);
+        assertEquals(1, m1[0], "marginal cruise trims C0 cliff first");
+        assertEquals(0, m1[1], "marginal cruise protects busy Prime C1");
+        assertEquals(0, m1[2], "marginal cruise protects 99% full-load GPU 1050MHz");
+
+        // 10. Marginal Cruise trims C1 over C0 when C1 is in 3.80GHz voltage cliff (emulator burst) while C0 is already at 2.22GHz Vmin!
+        int[] m2 = TuningController.computeMarginalCruiseStep(
+                89.5, 78.0, 65.0, 900.0, 1100.0, 17.0, 88, 16.0,
+                new double[] { 78.0, 89.5 }, new double[] { 25.0, 85.0 },
+                new double[] { 2227.2, 3801.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 2, 0 }, new int[] { 4, 5 }, 0, 3, false);
+        assertEquals(2, m2[0], "cool Vmin C0 stays untouched");
+        assertEquals(1, m2[1], "hot 3.80GHz cliff C1 trims down 1 step");
+
+        // 11. Regression (Endfield moving scene): C1 busy 78% at 3513MHz (91.1C vs 90C target) while C0 is only 32% at 2918MHz (84C):
+        //     Cruise MUST trim lightly-loaded high-voltage C0 first, NEVER slash bottleneck C1 to 2841MHz!
+        int[] m3 = TuningController.computeMarginalCruiseStep(
+                91.1, 84.6, 92.0, 1050.0, 1100.0, 17.1, 90, 21.0,
+                new double[] { 84.0, 91.1 }, new double[] { 32.0, 78.0 },
+                new double[] { 2918.4, 3513.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 0, 0 }, new int[] { 4, 4 }, 0, 3, false);
+        assertEquals(1, m3[0], "moving scene trims lightly-loaded 6-core C0 first");
+        assertEquals(0, m3[1], "moving scene protects busy 78% Prime C1 at 3513MHz");
+        assertEquals(0, m3[2], "GPU 1050MHz untouched");
+    }
+
+    private static void testGuardRaceAndPresetIsolation() {
+        // 1. Stale sample captured BEFORE applyPreset/setCpuCluster finished MUST skip guard even hours later
+        long graceNs = 900_000_000L;
+        assertTrue(TuningController.shouldSkipGuardForRecentChange(1000L, 1500L, 5_000_000_000L, graceNs),
+                "stale pre-change sample must always skip guard");
+        // 2. Sample captured right AFTER change but still inside 900ms hardware settle window MUST skip guard
+        assertTrue(TuningController.shouldSkipGuardForRecentChange(1600L, 1500L, 1500L + 500_000_000L, graceNs),
+                "sample inside grace window must skip guard");
+        // 3. Fresh sample captured AFTER change and past 900ms grace window MUST run guard normally
+        assertTrue(!TuningController.shouldSkipGuardForRecentChange(1500L + 1_000_000_000L, 1500L, 1500L + 1_200_000_000L, graceNs),
+                "fresh sample past grace window must run guard");
+        // 4. Before any target change (lastChangeNs == 0), guard runs normally
+        assertTrue(!TuningController.shouldSkipGuardForRecentChange(1000L, 0L, 2000L, graceNs),
+                "initial state must run guard");
+
+        // 5. Preset thermal isolation: switching sweetspot/emulator -> balanced/powersave/max/stock must NOT leak old thermal state!
+        SysfsReader fakeSysfs = new SysfsReader();
+        Models.DeviceCaps caps = fakeSysfs.getCaps();
+        caps.canControl = false; // Pure in-memory unit test, zero host sysfs writes
+        Models.CpuClusterInfo c0 = new Models.CpuClusterInfo();
+        c0.id = 0;
+        c0.cpus = Arrays.asList(0, 1, 2, 3, 4, 5);
+        c0.availableFreqsKhz = Arrays.asList(384000, 960000, 1152000, 1363200, 1555200, 1785600, 1996800, 2400000, 2918400, 3072000, 3532800);
+        c0.availableGovernors = Arrays.asList("walt", "performance");
+        Models.CpuClusterInfo c1 = new Models.CpuClusterInfo();
+        c1.id = 1;
+        c1.cpus = Arrays.asList(6, 7);
+        c1.availableFreqsKhz = Arrays.asList(1017600, 1689600, 2246400, 2649600, 3072000, 3513600, 4320000);
+        c1.availableGovernors = Arrays.asList("walt", "performance");
+        caps.cpuClusters.add(c0);
+        caps.cpuClusters.add(c1);
+        caps.gpu.available = true;
+        caps.gpu.availableFreqsHz = Arrays.asList(160_000_000L, 342_000_000L, 443_000_000L, 525_000_000L, 607_000_000L, 660_000_000L, 734_000_000L, 832_000_000L, 900_000_000L, 1_050_000_000L, 1_100_000_000L);
+
+        TuningController tc = new TuningController(fakeSysfs);
+        tc.initFromCurrentHardware();
+
+        tc.applyPreset("sweetspot");
+        assertEquals("sweetspot", tc.getActivePreset(), "activePreset=sweetspot");
+        assertEquals(1363200, tc.getCpuTargets().get(0).minKhz, "sweetspot C0 min 1363MHz");
+        assertEquals(2246400, tc.getCpuTargets().get(1).minKhz, "sweetspot C1 min 2246MHz Vmin floor");
+        assertEquals(660_000_000L, tc.getGpuTarget().minHz, "sweetspot GPU min 660MHz Vmin knee");
+        assertTrue(tc.getThermalControl().relaxEnabled, "sweetspot enables relax");
+        assertTrue(tc.getThermalControl().cruiseEnabled, "sweetspot enables cruise");
+        assertNear(17.5, tc.getThermalControl().cruiseMaxPowerW, 0.05, "sweetspot cruise power 17.5W");
+
+        tc.applyPreset("balanced");
+        assertEquals("balanced", tc.getActivePreset(), "activePreset=balanced");
+        assertEquals(960000, tc.getCpuTargets().get(0).minKhz, "balanced C0 min 960MHz");
+        assertEquals(1689600, tc.getCpuTargets().get(1).minKhz, "balanced C1 min 1689MHz");
+        assertEquals(342_000_000L, tc.getGpuTarget().minHz, "balanced GPU min 342MHz");
+        assertTrue(!tc.getThermalControl().relaxEnabled, "switching sweetspot->balanced must disable thermal relax");
+
+        tc.applyPreset("emulator");
+        assertEquals("emulator", tc.getActivePreset(), "activePreset=emulator");
+        assertEquals(1152000, tc.getCpuTargets().get(0).minKhz, "emulator C0 min 1152MHz");
+        assertEquals(2649600, tc.getCpuTargets().get(1).minKhz, "emulator C1 min 2649MHz Vmin knee");
+        assertEquals(443_000_000L, tc.getGpuTarget().minHz, "emulator GPU min 443MHz");
+        assertTrue(tc.getThermalControl().relaxEnabled, "emulator enables relax");
+        assertNear(16.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "emulator cruise power 16.0W");
+
+        tc.applyPreset("powersave");
+        assertEquals("powersave", tc.getActivePreset(), "activePreset=powersave");
+        assertEquals(384000, tc.getCpuTargets().get(0).minKhz, "powersave C0 min 384MHz");
+        assertEquals(1017600, tc.getCpuTargets().get(1).minKhz, "powersave C1 min 1017MHz");
+        assertEquals(160_000_000L, tc.getGpuTarget().minHz, "powersave GPU min 160MHz");
+        assertTrue(!tc.getThermalControl().relaxEnabled, "switching emulator->powersave must disable thermal relax");
+
+        tc.applyPreset("emulator");
+        tc.applyPreset("max");
+        assertEquals("max", tc.getActivePreset(), "activePreset=max");
+        assertEquals(1996800, tc.getCpuTargets().get(0).minKhz, "max C0 min 1996MHz");
+        assertEquals(3072000, tc.getCpuTargets().get(1).minKhz, "max C1 min 3072MHz");
+        assertEquals(832_000_000L, tc.getGpuTarget().minHz, "max GPU min 832MHz");
+        assertTrue(tc.getThermalControl().relaxEnabled, "max enables relax");
+        assertTrue(!tc.getThermalControl().cruiseEnabled, "max disables power cruise so 16W does not choke peak");
+        assertNear(0.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "max cruise power unlimited");
+
+        tc.applyPreset("performance");
+        assertEquals("performance", tc.getActivePreset(), "activePreset=performance");
+        assertEquals(1555200, tc.getCpuTargets().get(0).minKhz, "performance C0 min 1555MHz");
+        assertEquals(2649600, tc.getCpuTargets().get(1).minKhz, "performance C1 min 2649MHz Vmin knee");
+        assertEquals(734_000_000L, tc.getGpuTarget().minHz, "performance GPU min 734MHz");
+        assertEquals(1211000L, TuningController.parseMaxLongFromWhitespace("350000 533000 806000 1211000\n"), "LLCC max freq parser");
+        assertTrue(tc.getThermalControl().relaxEnabled, "performance enables relax");
+        assertTrue(tc.getThermalControl().cruiseEnabled, "performance enables high-headroom cruise");
+        assertNear(21.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "performance cruise power 21.0W");
+
+        tc.applyPreset("stock");
+        assertEquals("stock", tc.getActivePreset(), "activePreset=stock");
+        assertEquals(384000, tc.getCpuTargets().get(0).minKhz, "stock C0 min restored to 384MHz");
+        assertEquals(1017600, tc.getCpuTargets().get(1).minKhz, "stock C1 min restored to 1017MHz");
+        assertEquals(160_000_000L, tc.getGpuTarget().minHz, "stock GPU min restored to 160MHz");
+        assertTrue(!tc.getThermalControl().relaxEnabled, "stock disables relax");
+        assertTrue(!tc.getCpuTargets().get(0).locked, "stock unlocks CPU");
+        assertTrue(!tc.getGpuTarget().locked, "stock unlocks GPU");
+    }
+
+    private static void testSessionSummary() {
+        List<Models.TelemetrySample> list = new ArrayList<>();
+        long base = 1_700_000_000_000L;
+        for (int i = 0; i < 20; i++) {
+            Models.TelemetrySample s = makeSample(60.0, 16.67, 40.0, 50.0, 58.0, 8.0, false);
+            s.tsMs = base + i * 500L;
+            s.frameTimesMs = Arrays.asList(16.6, 16.7, 16.7);
+            list.add(s);
+        }
+        Models.SessionSummary sum = SessionRecorder.computeSummary("rec_1", "Test", "com.game", "Fit 8E", base, list);
+        assertNear(60.0, sum.avgFps, 0.2, "session avg FPS");
+        assertNear(8.0, sum.avgPowerW, 0.1, "session avg W");
+        assertNear(7.5, sum.fpsPerWatt, 0.2, "session FPS/W efficiency");
+        assertEquals(10, sum.durationSec, "session duration seconds");
+    }
+
+    private static void testPinAuthSecurity() {
+        assertTrue(DaemonMain.constantTimeEquals("482910", "482910"), "constant-time PIN match");
+        assertTrue(!DaemonMain.constantTimeEquals("482910", "482911"), "constant-time PIN mismatch");
+        assertTrue(!DaemonMain.constantTimeEquals("482910", ""), "constant-time empty PIN mismatch");
+        assertTrue(!DaemonMain.constantTimeEquals("482910", null), "constant-time null PIN mismatch");
+
+        DaemonMain.PinRateLimiter limiter = new DaemonMain.PinRateLimiter(5, 15_000L);
+        long t0 = 1_000_000L;
+        for (int i = 0; i < 4; i++) {
+            assertTrue(!limiter.recordFailure(t0 + i * 100L), "failure " + (i + 1) + " should not lock yet");
+            assertTrue(!limiter.isLocked(t0 + i * 100L), "not locked before threshold");
+        }
+        assertTrue(limiter.recordFailure(t0 + 500L), "5th failure triggers lockout");
+        assertTrue(limiter.isLocked(t0 + 5_000L), "still locked during 15s window");
+        assertEquals(11L, limiter.remainingLockoutSec(t0 + 5_000L), "remaining lockout seconds rounded up");
+        assertTrue(!limiter.isLocked(t0 + 16_000L), "lockout expires after 15s");
+
+        // Next failure after expiry starts a fresh failure window
+        assertTrue(!limiter.recordFailure(t0 + 16_500L), "fresh window after lockout expiry");
+        limiter.recordSuccess();
+        assertTrue(!limiter.isLocked(t0 + 16_600L), "success clears limiter state");
+    }
+
+    private static Models.TelemetrySample makeSample(double fps, double ftMs, double cpuLoad, double gpuLoad,
+                                                     double socTemp, double sysW, boolean staticScr) {
+        Models.TelemetrySample s = new Models.TelemetrySample();
+        s.fps = fps;
+        s.frameTimeMs = ftMs;
+        s.staticScreen = staticScr;
+        s.gpuLoadPct = gpuLoad;
+        s.tempsC.soc = socTemp;
+        s.tempsC.battery = 34.0;
+        s.power.systemW = sysW;
+        Models.CpuClusterTelemetry c0 = new Models.CpuClusterTelemetry();
+        c0.id = 0;
+        c0.loadPct = cpuLoad;
+        Models.CpuClusterTelemetry c1 = new Models.CpuClusterTelemetry();
+        c1.id = 1;
+        c1.loadPct = cpuLoad * 0.8;
+        s.cpuClusters.add(c0);
+        s.cpuClusters.add(c1);
+        return s;
+    }
+}

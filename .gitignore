@@ -1,0 +1,33 @@
+# Android build outputs, signing keys & release binaries
+android/build/
+android/release/*.apk
+android/release/*.idsig
+*.jks
+*.keystore
+*.idsig
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+
+# Windows .NET build outputs & local tool caches
+windows/.dotnet_home/
+windows/.appdata/
+windows/.localappdata/
+windows/.nuget/
+windows/**/bin/
+windows/**/obj/
+windows/release*/
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# Probe & runtime logs
+scripts/probe_part*.sh
+*.log
