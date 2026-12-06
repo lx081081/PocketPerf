@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:PocketPerf.Desktop.Controls"
-        Title="PocketPerf v0.0.1 (早期测试版) · 掌机性能台"
+        Title="PocketPerf v0.0.2 (早期测试版) · 掌机性能台"
         Width="1360" Height="850" MinWidth="1080" MinHeight="680"
         Background="{StaticResource BgDeep}"
         WindowStartupLocation="CenterScreen">
@@ -28,7 +28,7 @@
                     <Ellipse Width="12" Height="12" Fill="#2563EB" Margin="0,0,9,0"/>
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock Text="PocketPerf" FontWeight="Bold" FontSize="15.5"/>
-                        <TextBlock Text="掌机性能台 v0.0.1 早期测试版" FontSize="10.5" Foreground="{StaticResource TextMuted}"/>
+                        <TextBlock Text="掌机性能台 v0.0.2 早期测试版" FontSize="10.5" Foreground="{StaticResource TextMuted}"/>
                     </StackPanel>
                 </StackPanel>
 
@@ -289,11 +289,11 @@
                             </DockPanel>
                             <WrapPanel Grid.Row="1" Orientation="Horizontal">
                                 <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
-                                    <TextBlock Text="巡航目标温 (°C):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
+                                    <TextBlock Text="全局控温上限 (°C):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
                                     <TextBox x:Name="ThermalCruiseSocBox" Width="48" Text="88"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
-                                    <TextBlock Text="功耗上限 (W, 0不限):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
+                                    <TextBlock Text="全局功耗上限 (W, 0不限):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
                                     <TextBox x:Name="ThermalCruisePowerBox" Width="48" Text="17.5"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
@@ -306,7 +306,7 @@
                                 </StackPanel>
                                 <Button Content="应用温控策略" Style="{StaticResource PrimaryButton}" Padding="14,4" Margin="0,0,10,4" Click="BtnApplyThermal_Click"/>
                             </WrapPanel>
-                            <TextBlock Grid.Row="2" Text="二次能量模型巡航：超温/超功耗按边际瓦数优先削高压非瓶颈簇、严守 Vmin 地板保满载 GPU 与超大核，并周期稳压 ThermalHeadroom 防隐性锁 60；降温至 &lt;80°C 自动恢复。"
+                            <TextBlock Grid.Row="2" Text="全局控温与功耗上限与 Auto-TDP 共用同一套标准；超温/超功耗按边际瓦数优先削高压非瓶颈簇、严守 Vmin 地板保满载 GPU 与超大核，降温至 &lt;80°C 自动恢复。"
                                        Foreground="{StaticResource TextMuted}" FontSize="11" Margin="0,2,0,0"/>
                         </Grid>
                     </Border>
@@ -328,7 +328,7 @@
                             </Grid.RowDefinitions>
                             <DockPanel Grid.Row="0" Margin="0,0,0,8">
                                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-                                    <TextBlock Text="Auto-TDP 帧率闭环调度（PULSE 原理）" FontWeight="Bold" FontSize="14" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                    <TextBlock Text="Auto-TDP 帧率闭环调度（与恒温巡航共用全局温控/功耗上限）" FontWeight="Bold" FontSize="14" VerticalAlignment="Center" Margin="0,0,12,0"/>
                                     <CheckBox x:Name="ChkAutoTdp" Content="启用 Auto-TDP" FontWeight="SemiBold" Foreground="{StaticResource AccentEmerald}"/>
                                 </StackPanel>
                                 <TextBlock x:Name="AutoTdpLiveBadge" DockPanel.Dock="Right" Text="状态: 关闭" FontFamily="Consolas" Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center"/>
@@ -355,12 +355,12 @@
                                     </ComboBox>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,16,4">
-                                    <TextBlock Text="温控软上限 (°C):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
-                                    <TextBox x:Name="AutoTdpMaxTempBox" Width="54" Text="90"/>
+                                    <TextBlock Text="全局控温上限 (°C):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
+                                    <TextBox x:Name="AutoTdpMaxTempBox" Width="54" Text="88"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,16,4">
-                                    <TextBlock Text="功耗软上限 (W):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
-                                    <TextBox x:Name="AutoTdpMaxPowerBox" Width="54" Text="0"/>
+                                    <TextBlock Text="全局功耗上限 (W, 0不限):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
+                                    <TextBox x:Name="AutoTdpMaxPowerBox" Width="54" Text="17.5"/>
                                 </StackPanel>
                                 <Button Content="应用 Auto-TDP" Style="{StaticResource PrimaryButton}" Padding="14,4" Click="BtnApplyAutoTdp_Click"/>
                             </WrapPanel>
@@ -578,7 +578,7 @@
         <Border Grid.Row="2" Background="#FFFFFF" BorderBrush="{StaticResource BorderHair}" BorderThickness="0,1,0,0" Padding="16,0">
             <DockPanel LastChildFill="False">
                 <TextBlock x:Name="BottomLogText" DockPanel.Dock="Left" Text="就绪 · 可通过 USB ADB 或局域网 Wi-Fi 连接掌机" FontSize="11.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                <TextBlock x:Name="BottomRightText" DockPanel.Dock="Right" Text="PocketPerf v0.0.1 (Early Preview) · Minimalist Light" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="BottomRightText" DockPanel.Dock="Right" Text="PocketPerf v0.0.2 (Early Preview) · Minimalist Light" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
     </Grid>

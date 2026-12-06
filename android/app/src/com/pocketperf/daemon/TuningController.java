@@ -70,6 +70,22 @@ public final class TuningController {
 
     public TuningController(SysfsReader sysfs) {
         this.sysfs = sysfs;
+        syncUnifiedThermalPowerWall(thermalControl.cruiseSocTempC, thermalControl.cruiseMaxPowerW);
+    }
+
+    /**
+     * Single source of truth for the global soft temperature wall (55..min(94, safetySoc-1) C)
+     * and global power cap (0..35 W, 0 = unlimited), shared strictly across Thermal Cruise
+     * and Auto-TDP so there are never two competing thermal/power sliders or ceilings.
+     */
+    public synchronized void syncUnifiedThermalPowerWall(int tempC, double powerW) {
+        int maxAllowedTemp = Math.min(94, Math.max(55, thermalControl.safetySocTempC - 1));
+        int unifiedTemp = Models.clamp(tempC, 55, maxAllowedTemp);
+        double unifiedPower = Models.clamp(powerW, 0.0, 35.0);
+        thermalControl.cruiseSocTempC = unifiedTemp;
+        thermalControl.cruiseMaxPowerW = unifiedPower;
+        autoTdpConfig.maxTempC = unifiedTemp;
+        autoTdpConfig.maxPowerW = unifiedPower;
     }
 
     public void initFromCurrentHardware() {
@@ -267,8 +283,11 @@ public final class TuningController {
         if (cfg == null) return;
         boolean wasEnabled = this.autoTdpConfig.enabled;
         this.autoTdpConfig = cfg.copy();
+        syncUnifiedThermalPowerWall(cfg.maxTempC, cfg.maxPowerW);
         if (this.autoTdpConfig.enabled) {
-            autoTdpEngine.configureBounds(sysfs.getCaps(), cpuTargets, gpuTarget);
+            if (!wasEnabled) {
+                autoTdpEngine.configureBounds(sysfs.getCaps(), cpuTargets, gpuTarget);
+            }
         } else {
             autoTdpEngine.reset();
             if (wasEnabled) {
@@ -290,6 +309,7 @@ public final class TuningController {
             }
             autoTdpConfig.enabled = false;
             autoTdpEngine.reset();
+            syncUnifiedThermalPowerWall(88, 0.0);
             for (int i = 0; i < caps.cpuClusters.size() && i < cpuTargets.size(); i++) {
                 Models.CpuClusterInfo ci = caps.cpuClusters.get(i);
                 Models.CpuClusterTarget t = cpuTargets.get(i);
@@ -339,6 +359,8 @@ public final class TuningController {
             gpuMinRatio = 0.00;
             gpuRatio = 0.475;
             fanCurve = Models.FanConfig.defaultQuietCurve();
+            cruiseTargetSoc = 78;
+            cruiseTargetW = 9.0;
             gpuModPercent = 100;
             targetSchedProfile = "prime_balanced";
         } else if ("balanced".equals(p)) {
@@ -350,6 +372,8 @@ public final class TuningController {
             gpuMinRatio = 0.194;
             gpuRatio = 0.715;
             fanCurve = Models.FanConfig.defaultBalancedCurve();
+            cruiseTargetSoc = 84;
+            cruiseTargetW = 12.5;
             gpuModPercent = 140;
             targetSchedProfile = "prime_balanced";
         } else if ("sweetspot".equals(p)) {
@@ -484,16 +508,20 @@ public final class TuningController {
             } else {
                 thermalControl = tc;
                 thermalControl.cruiseStatus = wantCruise ? "cruising" : "off";
+                syncUnifiedThermalPowerWall(cruiseTargetSoc, cruiseTargetW);
             }
-        } else if (thermalControl.relaxEnabled || thermalControl.safetyTripped) {
-            if (caps.canControl) {
-                disableThermalRelax("");
-            } else {
-                thermalControl.relaxEnabled = false;
-                thermalControl.safetyTripped = false;
-                thermalControl.safetyMessage = "";
-                thermalControl.cruiseStatus = "off";
+        } else {
+            if (thermalControl.relaxEnabled || thermalControl.safetyTripped) {
+                if (caps.canControl) {
+                    disableThermalRelax("");
+                } else {
+                    thermalControl.relaxEnabled = false;
+                    thermalControl.safetyTripped = false;
+                    thermalControl.safetyMessage = "";
+                    thermalControl.cruiseStatus = "off";
+                }
             }
+            syncUnifiedThermalPowerWall(cruiseTargetSoc, cruiseTargetW);
         }
         activePreset = p;
         markTargetChanged();
@@ -524,7 +552,12 @@ public final class TuningController {
         }
         applyAllTargetsHardware();
         if (fan != null) setFan(fan);
-        if (autoTdp != null) setAutoTdp(autoTdp);
+        if (autoTdp != null) {
+            setAutoTdp(autoTdp);
+            if (this.autoTdpConfig.enabled) {
+                autoTdpEngine.configureBounds(sysfs.getCaps(), cpuTargets, gpuTarget);
+            }
+        }
         activePreset = (presetTag != null && !presetTag.isEmpty()) ? presetTag : "profile";
         markTargetChanged();
     }
@@ -535,8 +568,7 @@ public final class TuningController {
         thermalControl.safetySocTempC = Models.clamp(cfg.safetySocTempC, 75, 98);
         thermalControl.safetyBatTempC = Models.clamp(cfg.safetyBatTempC, 40, 48);
         thermalControl.cruiseEnabled = cfg.cruiseEnabled;
-        thermalControl.cruiseSocTempC = Models.clamp(cfg.cruiseSocTempC, 70, Math.min(94, thermalControl.safetySocTempC - 1));
-        thermalControl.cruiseMaxPowerW = Models.clamp(cfg.cruiseMaxPowerW, 0.0, 35.0);
+        syncUnifiedThermalPowerWall(cfg.cruiseSocTempC, cfg.cruiseMaxPowerW);
         thermalControl.autoRecover = cfg.autoRecover;
         safetySocOverTicks = 0;
         safetyBatOverTicks = 0;
@@ -559,7 +591,9 @@ public final class TuningController {
             if ("auto".equalsIgnoreCase(fanConfig.mode) && sysfs.getFanNode().available) {
                 Models.FanConfig fc = new Models.FanConfig();
                 fc.mode = "curve";
-                fc.curve = Models.FanConfig.defaultPerformanceCurve();
+                fc.manualPct = this.fanConfig.manualPct;
+                fc.maxPct = this.fanConfig.maxPct;
+                fc.curve = Models.FanConfig.defaultBalancedCurve();
                 setFan(fc);
             }
             markTargetChanged();
@@ -1147,22 +1181,9 @@ public final class TuningController {
         }
 
         // 1. Auto-TDP closed-loop frequency control OR Thermal Cruise + Manual Anti-Override Guard
+        //    (Both share the unified global temperature & power wall via syncUnifiedThermalPowerWall.)
         if (autoTdpConfig.enabled) {
-            Models.AutoTdpConfig effCfg = autoTdpConfig;
-            if (thermalControl.relaxEnabled && thermalControl.cruiseEnabled) {
-                effCfg = autoTdpConfig.copy();
-                if (thermalControl.cruiseSocTempC > 40) {
-                    effCfg.maxTempC = effCfg.maxTempC > 40
-                            ? Math.min(effCfg.maxTempC, thermalControl.cruiseSocTempC)
-                            : thermalControl.cruiseSocTempC;
-                }
-                if (thermalControl.cruiseMaxPowerW > 2.0) {
-                    effCfg.maxPowerW = effCfg.maxPowerW > 1.0
-                            ? Math.min(effCfg.maxPowerW, thermalControl.cruiseMaxPowerW)
-                            : thermalControl.cruiseMaxPowerW;
-                }
-            }
-            AutoTdpEngine.StepDecision decision = autoTdpEngine.tick(effCfg, sample);
+            AutoTdpEngine.StepDecision decision = autoTdpEngine.tick(autoTdpConfig, sample);
             sample.autoTdpStatus = decision.status;
             if (thermalControl.relaxEnabled && thermalControl.cruiseEnabled) {
                 String cs = ("thermal_cap".equals(decision.status) || "power_cap".equals(decision.status))

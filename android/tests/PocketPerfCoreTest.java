@@ -417,6 +417,12 @@ public final class PocketPerfCoreTest {
         TuningController tc = new TuningController(fakeSysfs);
         tc.initFromCurrentHardware();
 
+        // Initial unified wall check on boot
+        assertEquals(88, tc.getThermalControl().cruiseSocTempC, "boot unified temp on thermalControl");
+        assertEquals(88, tc.getAutoTdpConfig().maxTempC, "boot unified temp on autoTdp");
+        assertNear(17.5, tc.getThermalControl().cruiseMaxPowerW, 0.01, "boot unified power on thermalControl");
+        assertNear(17.5, tc.getAutoTdpConfig().maxPowerW, 0.01, "boot unified power on autoTdp");
+
         tc.applyPreset("sweetspot");
         assertEquals("sweetspot", tc.getActivePreset(), "activePreset=sweetspot");
         assertEquals(1363200, tc.getCpuTargets().get(0).minKhz, "sweetspot C0 min 1363MHz");
@@ -425,6 +431,8 @@ public final class PocketPerfCoreTest {
         assertTrue(tc.getThermalControl().relaxEnabled, "sweetspot enables relax");
         assertTrue(tc.getThermalControl().cruiseEnabled, "sweetspot enables cruise");
         assertNear(17.5, tc.getThermalControl().cruiseMaxPowerW, 0.05, "sweetspot cruise power 17.5W");
+        assertEquals(88, tc.getAutoTdpConfig().maxTempC, "sweetspot syncs autoTdp temp 88C");
+        assertNear(17.5, tc.getAutoTdpConfig().maxPowerW, 0.05, "sweetspot syncs autoTdp power 17.5W");
 
         tc.applyPreset("balanced");
         assertEquals("balanced", tc.getActivePreset(), "activePreset=balanced");
@@ -432,6 +440,9 @@ public final class PocketPerfCoreTest {
         assertEquals(1689600, tc.getCpuTargets().get(1).minKhz, "balanced C1 min 1689MHz");
         assertEquals(342_000_000L, tc.getGpuTarget().minHz, "balanced GPU min 342MHz");
         assertTrue(!tc.getThermalControl().relaxEnabled, "switching sweetspot->balanced must disable thermal relax");
+        assertEquals(84, tc.getThermalControl().cruiseSocTempC, "balanced unified temp 84C");
+        assertEquals(84, tc.getAutoTdpConfig().maxTempC, "balanced autoTdp temp 84C");
+        assertNear(12.5, tc.getAutoTdpConfig().maxPowerW, 0.05, "balanced unified power 12.5W");
 
         tc.applyPreset("emulator");
         assertEquals("emulator", tc.getActivePreset(), "activePreset=emulator");
@@ -440,6 +451,7 @@ public final class PocketPerfCoreTest {
         assertEquals(443_000_000L, tc.getGpuTarget().minHz, "emulator GPU min 443MHz");
         assertTrue(tc.getThermalControl().relaxEnabled, "emulator enables relax");
         assertNear(16.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "emulator cruise power 16.0W");
+        assertNear(16.0, tc.getAutoTdpConfig().maxPowerW, 0.05, "emulator syncs autoTdp power 16.0W");
 
         tc.applyPreset("powersave");
         assertEquals("powersave", tc.getActivePreset(), "activePreset=powersave");
@@ -447,6 +459,9 @@ public final class PocketPerfCoreTest {
         assertEquals(1017600, tc.getCpuTargets().get(1).minKhz, "powersave C1 min 1017MHz");
         assertEquals(160_000_000L, tc.getGpuTarget().minHz, "powersave GPU min 160MHz");
         assertTrue(!tc.getThermalControl().relaxEnabled, "switching emulator->powersave must disable thermal relax");
+        assertEquals(78, tc.getThermalControl().cruiseSocTempC, "powersave unified temp 78C");
+        assertEquals(78, tc.getAutoTdpConfig().maxTempC, "powersave autoTdp temp 78C");
+        assertNear(9.0, tc.getAutoTdpConfig().maxPowerW, 0.05, "powersave unified power 9.0W");
 
         tc.applyPreset("emulator");
         tc.applyPreset("max");
@@ -457,6 +472,8 @@ public final class PocketPerfCoreTest {
         assertTrue(tc.getThermalControl().relaxEnabled, "max enables relax");
         assertTrue(!tc.getThermalControl().cruiseEnabled, "max disables power cruise so 16W does not choke peak");
         assertNear(0.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "max cruise power unlimited");
+        assertEquals(90, tc.getAutoTdpConfig().maxTempC, "max syncs autoTdp temp 90C");
+        assertNear(0.0, tc.getAutoTdpConfig().maxPowerW, 0.01, "max syncs autoTdp power unlimited");
 
         tc.applyPreset("performance");
         assertEquals("performance", tc.getActivePreset(), "activePreset=performance");
@@ -467,6 +484,26 @@ public final class PocketPerfCoreTest {
         assertTrue(tc.getThermalControl().relaxEnabled, "performance enables relax");
         assertTrue(tc.getThermalControl().cruiseEnabled, "performance enables high-headroom cruise");
         assertNear(21.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "performance cruise power 21.0W");
+        assertEquals(90, tc.getAutoTdpConfig().maxTempC, "performance syncs autoTdp temp 90C");
+        assertNear(21.0, tc.getAutoTdpConfig().maxPowerW, 0.05, "performance syncs autoTdp power 21.0W");
+
+        // Bidirectional unified wall sync: Auto-TDP -> ThermalControl and ThermalControl -> Auto-TDP (including 55..69C range)
+        Models.AutoTdpConfig customTdp = tc.getAutoTdpConfig().copy();
+        customTdp.enabled = true;
+        customTdp.targetFps = 60;
+        customTdp.maxTempC = 64;
+        customTdp.maxPowerW = 11.5;
+        tc.setAutoTdp(customTdp);
+        assertEquals(64, tc.getThermalControl().cruiseSocTempC, "setAutoTdp syncs temp 64C to thermalControl");
+        assertNear(11.5, tc.getThermalControl().cruiseMaxPowerW, 0.01, "setAutoTdp syncs 11.5W to thermalControl");
+        assertEquals(64, Models.ThermalControlConfig.fromMap(tc.getThermalControl().toMap()).cruiseSocTempC,
+                "ThermalControlConfig.fromMap preserves 55..69C unified range");
+
+        tc.syncUnifiedThermalPowerWall(99, 50.0);
+        assertEquals(94, tc.getThermalControl().cruiseSocTempC, "unified wall clamps temp <= min(94, safety-1)");
+        assertEquals(94, tc.getAutoTdpConfig().maxTempC, "unified wall syncs clamped temp to autoTdp");
+        assertNear(35.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "unified wall clamps power <= 35W");
+        assertNear(35.0, tc.getAutoTdpConfig().maxPowerW, 0.01, "unified wall syncs clamped power to autoTdp");
 
         // Fan maxPct ceiling must be preserved when switching performance presets, and reset only on stock
         Models.FanConfig cappedFan = tc.getFanConfig().copy();
@@ -479,6 +516,10 @@ public final class PocketPerfCoreTest {
         tc.applyPreset("stock");
         assertEquals("stock", tc.getActivePreset(), "activePreset=stock");
         assertEquals(100, tc.getFanConfig().maxPct, "stock resets fan maxPct to 100");
+        assertEquals(88, tc.getThermalControl().cruiseSocTempC, "stock resets unified temp to 88C");
+        assertEquals(88, tc.getAutoTdpConfig().maxTempC, "stock resets autoTdp temp to 88C");
+        assertNear(0.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "stock resets unified power to unlimited");
+        assertNear(0.0, tc.getAutoTdpConfig().maxPowerW, 0.01, "stock resets autoTdp power to unlimited");
         assertEquals(384000, tc.getCpuTargets().get(0).minKhz, "stock C0 min restored to 384MHz");
         assertEquals(1017600, tc.getCpuTargets().get(1).minKhz, "stock C1 min restored to 1017MHz");
         assertEquals(160_000_000L, tc.getGpuTarget().minHz, "stock GPU min restored to 160MHz");

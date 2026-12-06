@@ -14,7 +14,7 @@ public final class Models {
     private Models() {}
 
     public static final int PROTOCOL_VERSION = 1;
-    public static final String DAEMON_VERSION = "0.0.1";
+    public static final String DAEMON_VERSION = "0.0.2";
     public static final int DEFAULT_PORT = 27183;
     public static final int DISCOVERY_UDP_PORT = 27184;
 
@@ -399,7 +399,7 @@ public final class Models {
             c.safetySocTempC = clamp(JsonUtil.numInt(m, "safetySocTempC", 95), 75, 98);
             c.safetyBatTempC = clamp(JsonUtil.numInt(m, "safetyBatTempC", 45), 40, 48);
             c.cruiseEnabled = JsonUtil.bool(m, "cruiseEnabled", true);
-            c.cruiseSocTempC = clamp(JsonUtil.numInt(m, "cruiseSocTempC", 88), 70, 94);
+            c.cruiseSocTempC = clamp(JsonUtil.numInt(m, "cruiseSocTempC", 88), 55, 94);
             c.cruiseMaxPowerW = clamp(JsonUtil.numDouble(m, "cruiseMaxPowerW", 17.5), 0.0, 35.0);
             c.autoRecover = JsonUtil.bool(m, "autoRecover", true);
             c.cruiseStatus = JsonUtil.str(m, "cruiseStatus", "off");
@@ -725,7 +725,7 @@ public final class Models {
         public boolean enabled;
         public int targetFps = 60;
         public String aggressiveness = "balanced"; // efficient | balanced | smooth
-        public int maxTempC = 90;
+        public int maxTempC = 88;
         public double maxPowerW = 0.0; // 0 = unlimited
 
         public AutoTdpConfig copy() {
@@ -754,8 +754,8 @@ public final class Models {
             a.enabled = JsonUtil.bool(m, "enabled", false);
             a.targetFps = JsonUtil.numInt(m, "targetFps", 60);
             a.aggressiveness = JsonUtil.str(m, "aggressiveness", "balanced");
-            a.maxTempC = JsonUtil.numInt(m, "maxTempC", 90);
-            a.maxPowerW = JsonUtil.numDouble(m, "maxPowerW", 0.0);
+            a.maxTempC = clamp(JsonUtil.numInt(m, "maxTempC", 88), 55, 94);
+            a.maxPowerW = clamp(JsonUtil.numDouble(m, "maxPowerW", 0.0), 0.0, 35.0);
             return a;
         }
     }

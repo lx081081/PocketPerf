@@ -185,7 +185,7 @@ public sealed class AutoTdpConfig
     [JsonPropertyName("enabled")] public bool Enabled { get; set; }
     [JsonPropertyName("targetFps")] public int TargetFps { get; set; } = 60;
     [JsonPropertyName("aggressiveness")] public string Aggressiveness { get; set; } = "balanced";
-    [JsonPropertyName("maxTempC")] public int MaxTempC { get; set; } = 90;
+    [JsonPropertyName("maxTempC")] public int MaxTempC { get; set; } = 88;
     [JsonPropertyName("maxPowerW")] public double MaxPowerW { get; set; }
 }
 

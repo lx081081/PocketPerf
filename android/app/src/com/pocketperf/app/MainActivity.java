@@ -153,7 +153,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
     // Page 2: Smart FPS (Auto-TDP)
     private Switch swAutoTdp;
-    private TextView autoTdpStatusTv, autoTdpTempValTv, autoTdpPowerValTv;
+    private TextView autoTdpStatusTv, autoTdpScopeTv, autoTdpTempValTv, autoTdpPowerValTv;
     private SeekBar autoTdpTempSeek, autoTdpPowerSeek;
     private final List<TextView> tdpFpsChips = new ArrayList<>();
     private final List<TextView> tdpAggrChips = new ArrayList<>();
@@ -1101,7 +1101,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         LinearLayout tcHead = new LinearLayout(this);
         tcHead.setOrientation(LinearLayout.HORIZONTAL);
         tcHead.setGravity(Gravity.CENTER_VERTICAL);
-        tcHead.addView(makeSectionTitle("控温与安全兜底微调"));
+        tcHead.addView(makeSectionTitle("全局控温与安全兜底"));
         View tcSp = new View(this);
         tcSp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
         tcHead.addView(tcSp);
@@ -1115,12 +1115,12 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         tcHead.addView(spaced(swThermalAutoRecover, 12));
         advThermalCard.addView(tcHead);
 
-        thermalCruiseSocSeek = makeBlueSeekBar(24); // 70..94 C
-        thermalCruiseSocSeek.setProgress(18); // 88 C
-        thermalCruiseSocVal = addSliderRow(advThermalCard, "控温目标", thermalCruiseSocSeek);
+        thermalCruiseSocSeek = makeBlueSeekBar(39); // 55..94 C (unified with Auto-TDP)
+        thermalCruiseSocSeek.setProgress(33); // 88 C
+        thermalCruiseSocVal = addSliderRow(advThermalCard, "全局控温上限", thermalCruiseSocSeek);
         thermalCruiseSocVal.setText("88 °C");
         thermalCruiseSocSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { thermalCruiseSocVal.setText((70 + p) + " °C"); }
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { thermalCruiseSocVal.setText((55 + p) + " °C"); }
             @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 activeDraggingSeekBar = null;
@@ -1128,9 +1128,9 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             }
         });
 
-        thermalCruisePowerSeek = makeBlueSeekBar(50); // 0..25.0 W in 0.5 W steps
+        thermalCruisePowerSeek = makeBlueSeekBar(50); // 0..25.0 W in 0.5 W steps (unified with Auto-TDP)
         thermalCruisePowerSeek.setProgress(35); // 17.5 W
-        thermalCruisePowerVal = addSliderRow(advThermalCard, "功耗上限", thermalCruisePowerSeek);
+        thermalCruisePowerVal = addSliderRow(advThermalCard, "全局功耗上限", thermalCruisePowerSeek);
         thermalCruisePowerVal.setText("17.5 W");
         thermalCruisePowerSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { thermalCruisePowerVal.setText(formatCruiseWatts(p * 0.5)); }
@@ -1293,17 +1293,17 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         autoTdpStatusTv.setPadding(0, dp(4), 0, dp(4));
         card.addView(autoTdpStatusTv);
 
-        TextView intro = new TextView(this);
-        intro.setText("选好想稳住的目标帧率即可：检测到掉帧会自动提速，画面轻松时自动降频省电；开启后会临时接管「性能模式」的固定频率上限。");
-        intro.setTextColor(COL_MUTED);
-        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.3f);
-        intro.setPadding(dp(12), dp(7), dp(12), dp(7));
+        autoTdpScopeTv = new TextView(this);
+        autoTdpScopeTv.setTextColor(COL_MUTED);
+        autoTdpScopeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.3f);
+        autoTdpScopeTv.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable ibg = new GradientDrawable();
         ibg.setColor(COL_SUBCARD);
         ibg.setCornerRadius(dp(10));
         ibg.setStroke(dp(1), COL_BORDER);
-        intro.setBackground(ibg);
-        card.addView(intro);
+        autoTdpScopeTv.setBackground(ibg);
+        updateAutoTdpScopeText();
+        card.addView(autoTdpScopeTv);
 
         card.addView(makeSubLabel("想稳住多少帧？"));
         LinearLayout fpsRow = new LinearLayout(this);
@@ -1342,10 +1342,10 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         }
         card.addView(aggrRow);
 
-        autoTdpTempSeek = makeBlueSeekBar(40);
-        autoTdpTempSeek.setProgress(27);
-        autoTdpTempValTv = addSliderRow(card, "芯片控温上限", autoTdpTempSeek);
-        autoTdpTempValTv.setText("82 °C");
+        autoTdpTempSeek = makeBlueSeekBar(39); // 55..94 C (unified with Thermal Cruise)
+        autoTdpTempSeek.setProgress(33); // 88 C
+        autoTdpTempValTv = addSliderRow(card, "全局控温上限", autoTdpTempSeek);
+        autoTdpTempValTv.setText("88 °C");
         autoTdpTempSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { autoTdpTempValTv.setText((55 + p) + " °C"); }
             @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
@@ -1355,12 +1355,12 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             }
         });
 
-        autoTdpPowerSeek = makeBlueSeekBar(25);
-        autoTdpPowerSeek.setProgress(0);
-        autoTdpPowerValTv = addSliderRow(card, "整机功耗上限", autoTdpPowerSeek);
-        autoTdpPowerValTv.setText("不限");
+        autoTdpPowerSeek = makeBlueSeekBar(50); // 0..25.0 W in 0.5 W steps (unified with Thermal Cruise)
+        autoTdpPowerSeek.setProgress(35); // 17.5 W
+        autoTdpPowerValTv = addSliderRow(card, "全局功耗上限", autoTdpPowerSeek);
+        autoTdpPowerValTv.setText("17.5 W");
         autoTdpPowerSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { autoTdpPowerValTv.setText(p == 0 ? "不限" : (p + " W")); }
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { autoTdpPowerValTv.setText(formatCruiseWatts(p * 0.5)); }
             @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 activeDraggingSeekBar = null;
@@ -1369,7 +1369,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         });
 
         TextView note = new TextView(this);
-        note.setText("小贴士：静止界面/菜单不会盲目提频耗电；如果不确定功耗上限设多少，保持「不限」即可。");
+        note.setText("小贴士：静止界面/菜单不会盲目提频耗电；控温与功耗上限与「温控调度」全局同步，拖动任一页滑块都会实时联动。");
         note.setTextColor(COL_MUTED);
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         note.setPadding(0, dp(6), 0, 0);
@@ -1906,7 +1906,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 swThermalCruise.setChecked(tc.cruiseEnabled);
                 swThermalAutoRecover.setChecked(tc.autoRecover);
                 if (activeDraggingSeekBar != thermalCruiseSocSeek) {
-                    thermalCruiseSocSeek.setProgress(Models.clamp(tc.cruiseSocTempC - 70, 0, 24));
+                    thermalCruiseSocSeek.setProgress(Models.clamp(tc.cruiseSocTempC - 55, 0, 39));
                     thermalCruiseSocVal.setText(tc.cruiseSocTempC + " °C");
                 }
                 if (activeDraggingSeekBar != thermalCruisePowerSeek) {
@@ -2002,13 +2002,13 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 selectedTdpFps = ac.targetFps;
                 selectedTdpAggr = ac.aggressiveness;
                 if (activeDraggingSeekBar != autoTdpTempSeek) {
-                    autoTdpTempSeek.setProgress(Models.clamp(ac.maxTempC - 55, 0, 40));
+                    autoTdpTempSeek.setProgress(Models.clamp(ac.maxTempC - 55, 0, 39));
                     autoTdpTempValTv.setText(ac.maxTempC + " °C");
                 }
                 if (activeDraggingSeekBar != autoTdpPowerSeek) {
-                    int pW = Models.clamp((int) Math.round(ac.maxPowerW), 0, 25);
-                    autoTdpPowerSeek.setProgress(pW);
-                    autoTdpPowerValTv.setText(pW == 0 ? "不限" : (pW + " W"));
+                    int apHalfW = Models.clamp((int) Math.round(ac.maxPowerW * 2.0), 0, 50);
+                    autoTdpPowerSeek.setProgress(apHalfW);
+                    autoTdpPowerValTv.setText(formatCruiseWatts(apHalfW * 0.5));
                 }
                 refreshTdpChips();
             }
@@ -2059,6 +2059,14 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         if (presetGuideTv != null) {
             presetGuideTv.setText(UiLabels.presetGuideText(currentPreset));
         }
+        updateAutoTdpScopeText();
+    }
+
+    private void updateAutoTdpScopeText() {
+        if (autoTdpScopeTv == null) return;
+        UiLabels.PresetMeta pm = UiLabels.findPreset(currentPreset);
+        String modeLabel = pm != null ? ("「" + pm.title + "」") : "当前自定义频点";
+        autoTdpScopeTv.setText("按帧率自动升降频（频率上限跟随" + modeLabel + "），全局控温与功耗上限与「温控调度」共用同一套标准。");
     }
 
     private static String formatCruiseWatts(double w) {
@@ -2088,7 +2096,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 75 + thermalSafetySocSeek.getProgress(),
                 40 + thermalSafetyBatSeek.getProgress(),
                 swThermalCruise.isChecked(),
-                70 + thermalCruiseSocSeek.getProgress(),
+                55 + thermalCruiseSocSeek.getProgress(),
                 thermalCruisePowerSeek.getProgress() * 0.5,
                 swThermalAutoRecover.isChecked());
     }
@@ -2416,7 +2424,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 selectedTdpFps,
                 selectedTdpAggr,
                 55 + autoTdpTempSeek.getProgress(),
-                autoTdpPowerSeek.getProgress());
+                autoTdpPowerSeek.getProgress() * 0.5);
     }
 
     private void refreshTdpChips() {

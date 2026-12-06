@@ -65,8 +65,8 @@ public final class OsdService extends Service implements DaemonClient.Listener {
     private boolean autoTdpEnabled = false;
     private int autoTdpTargetFps = 60;
     private String autoTdpAggr = "balanced";
-    private int autoTdpMaxTempC = 90;
-    private double autoTdpMaxPowerW = 0.0;
+    private int autoTdpMaxTempC = 88;
+    private double autoTdpMaxPowerW = 17.5;
     private boolean thermalRelaxEnabled = false;
     private int safetySocTempC = 95;
     private int safetyBatTempC = 45;
@@ -267,8 +267,8 @@ public final class OsdService extends Service implements DaemonClient.Listener {
         r3.addView(makeChip("风:安静", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultQuietCurve())));
         r3.addView(makeChip("风:均衡", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultBalancedCurve())));
         r3.addView(makeChip("风:强力", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultPerformanceCurve())));
-        r3.addView(makeChip("显卡-", false, v -> stepGpu(-1)));
-        r3.addView(makeChip("显卡+", false, v -> stepGpu(1)));
+        r3.addView(makeChip("GPU-", false, v -> stepGpu(-1)));
+        r3.addView(makeChip("GPU+", false, v -> stepGpu(1)));
         box.addView(r3);
 
         LinearLayout r4 = makeRow();
@@ -392,8 +392,8 @@ public final class OsdService extends Service implements DaemonClient.Listener {
             autoTdpEnabled = JsonUtil.bool(tdp, "enabled", false);
             autoTdpTargetFps = JsonUtil.numInt(tdp, "targetFps", 60);
             autoTdpAggr = JsonUtil.str(tdp, "aggressiveness", "balanced");
-            autoTdpMaxTempC = JsonUtil.numInt(tdp, "maxTempC", 90);
-            autoTdpMaxPowerW = JsonUtil.numDouble(tdp, "maxPowerW", 0.0);
+            autoTdpMaxTempC = JsonUtil.numInt(tdp, "maxTempC", 88);
+            autoTdpMaxPowerW = JsonUtil.numDouble(tdp, "maxPowerW", 17.5);
         }
         Map<String, Object> tc = JsonUtil.map(state, "thermalControl");
         if (tc != null) {
@@ -459,11 +459,12 @@ public final class OsdService extends Service implements DaemonClient.Listener {
             sb.append(String.format(Locale.US, "功耗 %.1fW  电量%d%%  机身%.1f°C\n",
                     s.power.systemW, s.power.capacityPct, s.tempsC.skin));
             int totalC = s.cpuClusters.size();
-            for (Models.CpuClusterTelemetry c : s.cpuClusters) {
+            for (int i = totalC - 1; i >= 0; i--) {
+                Models.CpuClusterTelemetry c = s.cpuClusters.get(i);
                 sb.append(String.format(Locale.US, "%s %4dMHz (%2.0f%%)\n",
                         UiLabels.formatClusterShort(c.id, totalC), c.curKhz / 1000, c.loadPct));
             }
-            sb.append(String.format(Locale.US, "显卡 %4dMHz (%2.0f%%)  芯片%.0f°C\n",
+            sb.append(String.format(Locale.US, "GPU  %4dMHz (%2.0f%%)  芯片%.0f°C\n",
                     s.gpuCurMhz, s.gpuLoadPct, s.tempsC.soc));
             sb.append(String.format(Locale.US, "风扇 %d转(%d%%)  稳帧:%s",
                     s.fan.rpm, s.fan.pct, UiLabels.formatAutoTdpStatus(s.autoTdpStatus, true)));

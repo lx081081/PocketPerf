@@ -1,6 +1,6 @@
 # PocketPerf Protocol v1 (TCP / JSON-Lines)
 
-> 对应版本：`v0.0.1`（早期测试版 / Early Preview）
+> 对应版本：`v0.0.2`（早期测试版 / Early Preview）
 
 All messages between the handheld `DaemonMain` server and clients (on-device Android App/OSD, Windows Desktop Client over USB `adb forward` or LAN Wi-Fi) are **UTF-8 single-line JSON objects terminated by `\n`**.
 
@@ -22,7 +22,7 @@ All messages between the handheld `DaemonMain` server and clients (on-device And
 
 Client sends:
 ```json
-{"id":1,"type":"hello","client":"win-desktop","version":"0.0.1","pin":"123456"}
+{"id":1,"type":"hello","client":"win-desktop","version":"0.0.2","pin":"123456"}
 ```
 
 Server replies with `hello_ack` containing dynamically-discovered hardware capabilities + current state:
@@ -32,7 +32,7 @@ Server replies with `hello_ack` containing dynamically-discovered hardware capab
   "type": "hello_ack",
   "ok": true,
   "protocolVersion": 1,
-  "daemonVersion": "0.0.1",
+  "daemonVersion": "0.0.2",
   "device": {
     "model": "Pocket FIT Elite",
     "device": "PocketFITElite",
@@ -159,8 +159,8 @@ Server replies with `hello_ack` containing dynamically-discovered hardware capab
 | `set_cpu_cluster` | `clusterId`, `minKhz?`, `maxKhz?`, `governor?`, `onlineMask?`, `lock?` | Set CPU cluster frequency bounds, governor, core online mask, and anti-override lock |
 | `set_gpu` | `minHz?`, `maxHz?`, `governor?`, `lock?` | Set GPU frequency bounds (syncing `devfreq` and KGSL `min/max_pwrlevel`) |
 | `set_fan` | `mode` (`auto`/`manual`/`curve`), `manualPct?`, `maxPct?` (`20`–`100`), `curve?` (`[{tempC, pct}]`) | Control handheld PWM fan, custom temperature-speed curve, and maximum speed ceiling |
-| `set_auto_tdp` | `enabled`, `targetFps`, `aggressiveness` (`efficient`/`balanced`/`smooth`), `maxTempC`, `maxPowerW` | Configure asymmetric closed-loop Auto-TDP FPS governor |
-| `set_thermal_control` | `relaxEnabled`, `cruiseEnabled`, `cruiseTargetTempC`, `cruiseMaxPowerW`, `safetyBattMaxC`, `safetySkinMaxC`, `safetySocMaxC` | Configure thermal-wall relaxation & quadratic marginal-cost thermal cruise with hardware safety cutoffs |
+| `set_auto_tdp` | `enabled`, `targetFps`, `aggressiveness` (`efficient`/`balanced`/`smooth`), `maxTempC` (`55`–`94`), `maxPowerW` (`0`–`35`) | Configure asymmetric closed-loop Auto-TDP FPS governor; `maxTempC`/`maxPowerW` sync bidirectionally with the global Thermal Cruise wall |
+| `set_thermal_control` | `relaxEnabled`, `cruiseEnabled`, `cruiseSocTempC` (`55`–`94`), `cruiseMaxPowerW` (`0`–`35`), `safetySocTempC`, `safetyBatTempC`, `autoRecover` | Configure thermal-wall relaxation & quadratic marginal-cost thermal cruise with hardware safety cutoffs; `cruiseSocTempC`/`cruiseMaxPowerW` sync bidirectionally with Auto-TDP |
 | `apply_preset` | `preset` (`powersave`/`balanced`/`sweetspot`/`emulator`/`performance`/`max`/`stock`) | Apply one-click preset across CPU/GPU/Fan/Thermal/Sched/Auto-TDP |
 | `set_sched_profile` | `profile` (`stock`/`balanced`/`gaming`/`ultra`) | Tune kernel WALT / scheduler boost profile |
 | `set_guard` | `enabled` | Toggle anti-override frequency guard loop |

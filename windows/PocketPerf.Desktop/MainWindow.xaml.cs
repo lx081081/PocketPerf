@@ -627,10 +627,10 @@ public partial class MainWindow : Window
                 ThermalStatusText.Text = "原厂温控运行中";
             }
 
-            // Auto-TDP
+            // Auto-TDP (shares unified global temperature/power wall with Thermal Cruise)
             ChkAutoTdp.IsChecked = st.AutoTdp.Enabled;
             AutoTdpMaxTempBox.Text = st.AutoTdp.MaxTempC.ToString(CultureInfo.InvariantCulture);
-            AutoTdpMaxPowerBox.Text = st.AutoTdp.MaxPowerW.ToString("F0", CultureInfo.InvariantCulture);
+            AutoTdpMaxPowerBox.Text = st.AutoTdp.MaxPowerW.ToString("0.#", CultureInfo.InvariantCulture);
             SelectComboByTag(AutoTdpFpsCombo, st.AutoTdp.TargetFps.ToString(CultureInfo.InvariantCulture));
             SelectComboByTag(AutoTdpAggrCombo, st.AutoTdp.Aggressiveness);
 
@@ -820,7 +820,7 @@ public partial class MainWindow : Window
         if (!_conn.IsConnected) return;
         int socLim = int.TryParse(ThermalSocLimitBox.Text, out var s) ? Math.Clamp(s, 75, 98) : 95;
         int batLim = int.TryParse(ThermalBatLimitBox.Text, out var b) ? Math.Clamp(b, 40, 48) : 45;
-        int cruiseSoc = int.TryParse(ThermalCruiseSocBox.Text, out var cs) ? Math.Clamp(cs, 70, 94) : 88;
+        int cruiseSoc = int.TryParse(ThermalCruiseSocBox.Text, out var cs) ? Math.Clamp(cs, 55, Math.Min(94, socLim - 1)) : 88;
         double cruisePwr = double.TryParse(ThermalCruisePowerBox.Text, CultureInfo.InvariantCulture, out var cp) ? Math.Clamp(cp, 0, 35) : 17.5;
         bool cruiseOn = ChkThermalCruise.IsChecked == true;
         bool autoRec = ChkThermalAutoRecover.IsChecked == true;
@@ -871,8 +871,8 @@ public partial class MainWindow : Window
         if (!_conn.IsConnected) return;
         int targetFps = int.TryParse((AutoTdpFpsCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString(), out var f) ? f : 60;
         string aggr = (AutoTdpAggrCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "balanced";
-        int maxTemp = int.TryParse(AutoTdpMaxTempBox.Text, out var mt) ? Math.Clamp(mt, 50, 100) : 82;
-        double maxPwr = double.TryParse(AutoTdpMaxPowerBox.Text, CultureInfo.InvariantCulture, out var mp) ? Math.Max(0, mp) : 0;
+        int maxTemp = int.TryParse(AutoTdpMaxTempBox.Text, out var mt) ? Math.Clamp(mt, 55, 94) : 88;
+        double maxPwr = double.TryParse(AutoTdpMaxPowerBox.Text, CultureInfo.InvariantCulture, out var mp) ? Math.Clamp(mp, 0, 35) : 0;
 
         await _conn.SendRpcAsync(new Dictionary<string, object?>
         {
@@ -883,7 +883,10 @@ public partial class MainWindow : Window
             ["maxTempC"] = maxTemp,
             ["maxPowerW"] = maxPwr
         });
-        SetLog(ChkAutoTdp.IsChecked == true ? $"Auto-TDP 已开启：目标 {targetFps} FPS ({aggr})" : "Auto-TDP 已关闭");
+        string pwrStr = maxPwr > 0 ? $"{maxPwr:0.#}W" : "不限";
+        SetLog(ChkAutoTdp.IsChecked == true
+            ? $"Auto-TDP 已开启：目标 {targetFps} FPS ({aggr}) · 全局上限 {maxTemp}°C/{pwrStr}"
+            : $"Auto-TDP 已关闭 · 全局上限已同步为 {maxTemp}°C/{pwrStr}");
     }
 
     // ==================== FAN CONTROL ====================
