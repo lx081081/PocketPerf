@@ -158,7 +158,7 @@ Server replies with `hello_ack` containing dynamically-discovered hardware capab
 | `get_state` | *(none)* | Fetch current full `state` snapshot |
 | `set_cpu_cluster` | `clusterId`, `minKhz?`, `maxKhz?`, `governor?`, `onlineMask?`, `lock?` | Set CPU cluster frequency bounds, governor, core online mask, and anti-override lock |
 | `set_gpu` | `minHz?`, `maxHz?`, `governor?`, `lock?` | Set GPU frequency bounds (syncing `devfreq` and KGSL `min/max_pwrlevel`) |
-| `set_fan` | `mode` (`auto`/`manual`/`curve`), `manualPct?`, `curve?` (`[{tempC, pct}]`) | Control handheld PWM fan or temperature-speed curve |
+| `set_fan` | `mode` (`auto`/`manual`/`curve`), `manualPct?`, `maxPct?` (`20`–`100`), `curve?` (`[{tempC, pct}]`) | Control handheld PWM fan, custom temperature-speed curve, and maximum speed ceiling |
 | `set_auto_tdp` | `enabled`, `targetFps`, `aggressiveness` (`efficient`/`balanced`/`smooth`), `maxTempC`, `maxPowerW` | Configure asymmetric closed-loop Auto-TDP FPS governor |
 | `set_thermal_control` | `relaxEnabled`, `cruiseEnabled`, `cruiseTargetTempC`, `cruiseMaxPowerW`, `safetyBattMaxC`, `safetySkinMaxC`, `safetySocMaxC` | Configure thermal-wall relaxation & quadratic marginal-cost thermal cruise with hardware safety cutoffs |
 | `apply_preset` | `preset` (`powersave`/`balanced`/`sweetspot`/`emulator`/`performance`/`max`/`stock`) | Apply one-click preset across CPU/GPU/Fan/Thermal/Sched/Auto-TDP |

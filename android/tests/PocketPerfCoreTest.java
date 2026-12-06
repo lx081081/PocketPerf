@@ -86,11 +86,37 @@ public final class PocketPerfCoreTest {
         assertEquals(75, Models.evaluateFanCurve(curve, 70.0), "midpoint 70C");
         assertEquals(100, Models.evaluateFanCurve(curve, 90.0), "above max temp");
 
-        // Skin-linked fan drive: when SoC=70C and skin=49C, skinEquiv=79C > 70C so fan ramps early!
+        // Skin-linked fan drive: gentle ramp only once chassis skin > 38C (49C skin -> 72.5C equiv > 70C SoC)
         double eff = Models.FanConfig.computeEffectiveFanTemp(70.0, 49.0);
-        assertNear(79.0, eff, 0.01, "skin-linked effective fan temp");
+        assertNear(72.5, eff, 0.01, "skin-linked effective fan temp");
         double effCoolSkin = Models.FanConfig.computeEffectiveFanTemp(70.0, 38.0);
         assertNear(70.0, effCoolSkin, 0.01, "cool skin falls back to SoC temp");
+
+        // Quieter default curves: silent at 40C idle for Quiet & Balanced, gentle 12% for Performance
+        assertEquals(0, Models.evaluateFanCurve(Models.FanConfig.defaultQuietCurve(), 40.0), "quiet curve silent at 40C");
+        assertEquals(0, Models.evaluateFanCurve(Models.FanConfig.defaultBalancedCurve(), 40.0), "balanced curve silent at 40C");
+        assertEquals(12, Models.evaluateFanCurve(Models.FanConfig.defaultPerformanceCurve(), 40.0), "perf curve gentle 12% at 40C");
+
+        // Fan maxPct ceiling & serialization round-trip
+        Models.FanConfig fc = new Models.FanConfig();
+        fc.mode = "curve";
+        fc.manualPct = 80;
+        fc.maxPct = 60;
+        fc.curve = Models.FanConfig.defaultPerformanceCurve();
+        Models.FanConfig fcRt = Models.FanConfig.fromMap(fc.toMap());
+        assertEquals(60, fcRt.maxPct, "FanConfig maxPct JSON round-trip");
+        assertEquals(60, TuningController.computeEffectiveFanPct(fcRt, 84.0, false), "curve speed clamped by maxPct");
+        assertEquals(60, TuningController.computeEffectiveFanPct(fcRt, 95.0, true), "emergency boost still respects user maxPct cap");
+        fcRt.mode = "manual";
+        assertEquals(60, TuningController.computeEffectiveFanPct(fcRt, 50.0, false), "manual speed clamped by maxPct");
+        fcRt.manualPct = 35;
+        assertEquals(35, TuningController.computeEffectiveFanPct(fcRt, 50.0, false), "manual speed below cap untouched");
+
+        // Exact curve matching vs custom curve detection
+        assertTrue(Models.FanConfig.curvesEqual(Models.FanConfig.defaultBalancedCurve(), Models.FanConfig.defaultBalancedCurve()), "identical balanced curves match");
+        List<Models.FanPoint> customCurve = Models.FanConfig.defaultBalancedCurve();
+        customCurve.get(2).pct = 45;
+        assertTrue(!Models.FanConfig.curvesEqual(customCurve, Models.FanConfig.defaultBalancedCurve()), "edited curve differs from preset");
     }
 
     private static void testPowerNormalization() {
@@ -442,8 +468,17 @@ public final class PocketPerfCoreTest {
         assertTrue(tc.getThermalControl().cruiseEnabled, "performance enables high-headroom cruise");
         assertNear(21.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "performance cruise power 21.0W");
 
+        // Fan maxPct ceiling must be preserved when switching performance presets, and reset only on stock
+        Models.FanConfig cappedFan = tc.getFanConfig().copy();
+        cappedFan.maxPct = 65;
+        tc.setFan(cappedFan);
+        tc.applyPreset("sweetspot");
+        assertEquals(65, tc.getFanConfig().maxPct, "applyPreset preserves user fan maxPct ceiling");
+        assertTrue(Models.FanConfig.curvesEqual(tc.getFanConfig().curve, Models.FanConfig.defaultBalancedCurve()), "sweetspot uses quieter balanced fan curve");
+
         tc.applyPreset("stock");
         assertEquals("stock", tc.getActivePreset(), "activePreset=stock");
+        assertEquals(100, tc.getFanConfig().maxPct, "stock resets fan maxPct to 100");
         assertEquals(384000, tc.getCpuTargets().get(0).minKhz, "stock C0 min restored to 384MHz");
         assertEquals(1017600, tc.getCpuTargets().get(1).minKhz, "stock C1 min restored to 1017MHz");
         assertEquals(160_000_000L, tc.getGpuTarget().minHz, "stock GPU min restored to 160MHz");

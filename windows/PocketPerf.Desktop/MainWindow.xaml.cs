@@ -375,7 +375,7 @@ public partial class MainWindow : Window
         }
         GpuLiveText.Text = $"当前 {s.GpuCurMhz} MHz ({s.GpuLoadPct:F0}%)";
         FanLiveRpmText.Text = s.Fan.Rpm > 0 ? $"{s.Fan.Rpm} RPM ({s.Fan.Pct}%)" : $"{s.Fan.Pct}%";
-        double effFanTemp = Math.Max(s.TempsC.Soc, s.TempsC.Skin > 30 ? 40.0 + (s.TempsC.Skin - 36.0) * 3.0 : s.TempsC.Soc);
+        double effFanTemp = Math.Max(s.TempsC.Soc, s.TempsC.Skin > 38.0 ? 45.0 + (s.TempsC.Skin - 38.0) * 2.5 : s.TempsC.Soc);
         FanCurve.SetLiveTemp(effFanTemp);
 
         // Recording button state sync
@@ -539,6 +539,7 @@ public partial class MainWindow : Window
             RadFanAuto.IsEnabled = caps.CanControl && caps.Fan.Available;
             RadFanManual.IsEnabled = caps.CanControl && caps.Fan.Available;
             RadFanCurve.IsEnabled = caps.CanControl && caps.Fan.Available;
+            FanMaxCapSlider.IsEnabled = caps.CanControl && caps.Fan.Available;
             FanManualSlider.IsEnabled = caps.CanControl && caps.Fan.Available;
         }
         finally
@@ -676,6 +677,13 @@ public partial class MainWindow : Window
                 FanManualSlider.Value = st.Fan.ManualPct;
                 FanManualValText.Text = $"{st.Fan.ManualPct}%";
             }
+            int capPct = Math.Clamp(st.Fan.MaxPct <= 0 ? 100 : st.Fan.MaxPct, 20, 100);
+            if (!FanMaxCapSlider.IsMouseCaptureWithin)
+            {
+                FanMaxCapSlider.Value = capPct;
+                FanMaxCapValText.Text = capPct >= 100 ? "不限" : $"{capPct}%";
+            }
+            FanCurve.SetMaxPct(capPct);
             FanCurve.SetCurve(st.Fan.Curve);
 
             // Profiles
@@ -887,6 +895,20 @@ public partial class MainWindow : Window
         await PushFanConfigAsync(mode, (int)Math.Round(FanManualSlider.Value), FanCurve.GetCurve());
     }
 
+    private void FanMaxCapSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        int cap = Math.Clamp((int)Math.Round(e.NewValue), 20, 100);
+        if (FanMaxCapValText != null) FanMaxCapValText.Text = cap >= 100 ? "不限" : $"{cap}%";
+        FanCurve?.SetMaxPct(cap);
+    }
+
+    private async void FanMaxCapSlider_Commit(object sender, MouseButtonEventArgs e)
+    {
+        if (!_conn.IsConnected) return;
+        string mode = RadFanManual.IsChecked == true ? "manual" : (RadFanCurve.IsChecked == true ? "curve" : "auto");
+        await PushFanConfigAsync(mode, (int)Math.Round(FanManualSlider.Value), FanCurve.GetCurve());
+    }
+
     private void FanManualSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (FanManualValText != null) FanManualValText.Text = $"{(int)Math.Round(e.NewValue)}%";
@@ -903,7 +925,7 @@ public partial class MainWindow : Window
 
     private async void FanCurvePresetQuiet_Click(object sender, RoutedEventArgs e)
     {
-        var pts = new List<FanPoint> { new() { TempC = 42, Pct = 0 }, new() { TempC = 54, Pct = 24 }, new() { TempC = 64, Pct = 46 }, new() { TempC = 73, Pct = 72 }, new() { TempC = 82, Pct = 95 } };
+        var pts = new List<FanPoint> { new() { TempC = 48, Pct = 0 }, new() { TempC = 58, Pct = 16 }, new() { TempC = 68, Pct = 28 }, new() { TempC = 78, Pct = 42 }, new() { TempC = 88, Pct = 58 } };
         FanCurve.SetCurve(pts);
         RadFanCurve.IsChecked = true;
         await PushFanConfigAsync("curve", (int)FanManualSlider.Value, pts);
@@ -911,7 +933,7 @@ public partial class MainWindow : Window
 
     private async void FanCurvePresetBalanced_Click(object sender, RoutedEventArgs e)
     {
-        var pts = new List<FanPoint> { new() { TempC = 38, Pct = 0 }, new() { TempC = 48, Pct = 36 }, new() { TempC = 58, Pct = 62 }, new() { TempC = 66, Pct = 84 }, new() { TempC = 74, Pct = 100 } };
+        var pts = new List<FanPoint> { new() { TempC = 44, Pct = 0 }, new() { TempC = 55, Pct = 22 }, new() { TempC = 66, Pct = 38 }, new() { TempC = 76, Pct = 55 }, new() { TempC = 86, Pct = 74 } };
         FanCurve.SetCurve(pts);
         RadFanCurve.IsChecked = true;
         await PushFanConfigAsync("curve", (int)FanManualSlider.Value, pts);
@@ -919,7 +941,7 @@ public partial class MainWindow : Window
 
     private async void FanCurvePresetPerf_Click(object sender, RoutedEventArgs e)
     {
-        var pts = new List<FanPoint> { new() { TempC = 35, Pct = 35 }, new() { TempC = 45, Pct = 58 }, new() { TempC = 54, Pct = 78 }, new() { TempC = 62, Pct = 92 }, new() { TempC = 68, Pct = 100 } };
+        var pts = new List<FanPoint> { new() { TempC = 42, Pct = 12 }, new() { TempC = 52, Pct = 32 }, new() { TempC = 64, Pct = 52 }, new() { TempC = 74, Pct = 72 }, new() { TempC = 84, Pct = 92 } };
         FanCurve.SetCurve(pts);
         RadFanCurve.IsChecked = true;
         await PushFanConfigAsync("curve", (int)FanManualSlider.Value, pts);
@@ -928,14 +950,17 @@ public partial class MainWindow : Window
     private async Task PushFanConfigAsync(string mode, int manualPct, List<FanPoint> curve)
     {
         if (!_conn.IsConnected) return;
+        int maxPct = Math.Clamp((int)Math.Round(FanMaxCapSlider.Value), 20, 100);
         await _conn.SendRpcAsync(new Dictionary<string, object?>
         {
             ["type"] = "set_fan",
             ["mode"] = mode,
             ["manualPct"] = manualPct,
+            ["maxPct"] = maxPct,
             ["curve"] = curve.Select(p => new Dictionary<string, object> { ["tempC"] = p.TempC, ["pct"] = p.Pct }).ToList()
         });
-        SetLog($"已下发风扇模式：{mode}" + (mode == "manual" ? $" ({manualPct}%)" : ""));
+        string capNote = maxPct < 100 ? $" · 上限 {maxPct}%" : "";
+        SetLog($"已下发风扇模式：{mode}" + (mode == "manual" ? $" ({manualPct}%)" : "") + capNote);
     }
 
     private async void SampleRateCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

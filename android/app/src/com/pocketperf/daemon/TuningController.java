@@ -234,6 +234,23 @@ public final class TuningController {
         return ok;
     }
 
+    public static int computeEffectiveFanPct(Models.FanConfig cfg, double smoothedTempC, boolean emergencyHot) {
+        if (cfg == null) return 0;
+        int cap = Models.clamp(cfg.maxPct, 20, 100);
+        if ("manual".equalsIgnoreCase(cfg.mode)) {
+            int pct = Models.clamp(cfg.manualPct, 0, 100);
+            if (emergencyHot) {
+                pct = Math.max(pct, cap);
+            }
+            return Math.min(pct, cap);
+        }
+        int desired = Models.evaluateFanCurve(cfg.curve, smoothedTempC);
+        if (emergencyHot) {
+            desired = Math.max(desired, cap);
+        }
+        return Math.min(desired, cap);
+    }
+
     public synchronized boolean setFan(Models.FanConfig cfg) {
         if (cfg == null) return false;
         this.fanConfig = cfg.copy();
@@ -242,11 +259,8 @@ public final class TuningController {
 
         if ("auto".equalsIgnoreCase(fanConfig.mode)) {
             return restoreStockFanAuto();
-        } else if ("manual".equalsIgnoreCase(fanConfig.mode)) {
-            return applyFanPercent(Models.clamp(fanConfig.manualPct, 0, 100));
         }
-        // curve mode will apply on next telemetry tick immediately
-        return applyFanPercent(Models.evaluateFanCurve(fanConfig.curve, smoothedFanTempC));
+        return applyFanPercent(computeEffectiveFanPct(fanConfig, smoothedFanTempC, false));
     }
 
     public synchronized void setAutoTdp(Models.AutoTdpConfig cfg) {
@@ -348,7 +362,7 @@ public final class TuningController {
             primeRatio = 0.622;
             gpuMinRatio = 0.532;
             gpuRatio = 0.945;
-            fanCurve = Models.FanConfig.defaultPerformanceCurve();
+            fanCurve = Models.FanConfig.defaultBalancedCurve();
             wantThermalRelax = true;
             wantCruise = true;
             cruiseTargetSoc = 88;
@@ -364,7 +378,7 @@ public final class TuningController {
             primeRatio = 0.756;
             gpuMinRatio = 0.301;
             gpuRatio = 0.787;
-            fanCurve = Models.FanConfig.defaultPerformanceCurve();
+            fanCurve = Models.FanConfig.defaultBalancedCurve();
             wantThermalRelax = true;
             wantCruise = true;
             cruiseTargetSoc = 88;
@@ -444,6 +458,8 @@ public final class TuningController {
 
         Models.FanConfig fc = new Models.FanConfig();
         fc.mode = "curve";
+        fc.manualPct = this.fanConfig.manualPct;
+        fc.maxPct = this.fanConfig.maxPct;
         fc.curve = fanCurve;
         setFan(fc);
 
@@ -1188,23 +1204,28 @@ public final class TuningController {
             }
         }
 
-        // 3. Skin + SoC dual-input fan curve (prevents skin hitting Qualcomm's ~50C throttle wall)
+        // 3. Skin + SoC dual-input fan curve with user maxPct ceiling
         if (sysfs.getFanNode().available && "curve".equalsIgnoreCase(fanConfig.mode)) {
             double baseSoc = sample.tempsC.soc > 5.0 ? sample.tempsC.soc : sample.tempsC.battery;
             double effTemp = Models.FanConfig.computeEffectiveFanTemp(baseSoc, sample.tempsC.skin);
             if (effTemp > 5.0) {
                 smoothedFanTempC = smoothedFanTempC * 0.65 + effTemp * 0.35;
-                int desiredPct = Models.evaluateFanCurve(fanConfig.curve, smoothedFanTempC);
-                if (thermalControl.relaxEnabled && (sample.tempsC.soc >= thermalControl.safetySocTempC - 8 || sample.tempsC.skin >= 50.0)) {
-                    desiredPct = 100;
-                }
+                boolean emergencyHot = thermalControl.relaxEnabled
+                        && (sample.tempsC.soc >= thermalControl.safetySocTempC - 2
+                            || sample.tempsC.skin >= 52.0
+                            || sample.tempsC.battery >= thermalControl.safetyBatTempC - 1);
+                int desiredPct = computeEffectiveFanPct(fanConfig, smoothedFanTempC, emergencyHot);
                 if (lastAppliedFanPct < 0 || Math.abs(desiredPct - lastAppliedFanPct) >= 3) {
                     applyFanPercent(desiredPct);
                 }
             }
         } else if (sysfs.getFanNode().available && "manual".equalsIgnoreCase(fanConfig.mode)) {
-            int desiredPct = Models.clamp(fanConfig.manualPct, 0, 100);
-            if (!fanShieldMounted && guardEnabled && Math.abs(sample.fan.pct - desiredPct) >= 4) {
+            boolean emergencyHot = thermalControl.relaxEnabled
+                    && (sample.tempsC.soc >= thermalControl.safetySocTempC - 2
+                        || sample.tempsC.skin >= 52.0
+                        || sample.tempsC.battery >= thermalControl.safetyBatTempC - 1);
+            int desiredPct = computeEffectiveFanPct(fanConfig, smoothedFanTempC, emergencyHot);
+            if (lastAppliedFanPct != desiredPct || (!fanShieldMounted && guardEnabled && Math.abs(sample.fan.pct - desiredPct) >= 4)) {
                 applyFanPercent(desiredPct);
             }
         }

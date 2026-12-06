@@ -405,23 +405,34 @@
                                         <RadioButton x:Name="RadFanManual" Content="手动固定" GroupName="FanMode" Margin="0,0,14,0" Click="FanMode_Changed"/>
                                         <RadioButton x:Name="RadFanCurve" Content="双温联动曲线" GroupName="FanMode" Click="FanMode_Changed"/>
                                     </StackPanel>
+                                    <Grid Margin="0,2,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="72"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="68"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="转速上限" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                        <Slider x:Name="FanMaxCapSlider" Grid.Column="1" Minimum="20" Maximum="100" Value="100"
+                                                ValueChanged="FanMaxCapSlider_ValueChanged" PreviewMouseUp="FanMaxCapSlider_Commit"/>
+                                        <TextBlock x:Name="FanMaxCapValText" Grid.Column="2" Text="不限" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                    </Grid>
                                     <Grid Margin="0,2,0,8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="72"/>
                                             <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="52"/>
+                                            <ColumnDefinition Width="68"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="手动转速" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                                        <Slider x:Name="FanManualSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="50"
+                                        <Slider x:Name="FanManualSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="40"
                                                 ValueChanged="FanManualSlider_ValueChanged" PreviewMouseUp="FanManualSlider_Commit"/>
-                                        <TextBlock x:Name="FanManualValText" Grid.Column="2" Text="50%" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="FanManualValText" Grid.Column="2" Text="40%" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                     </Grid>
                                     <controls:FanCurveEditor x:Name="FanCurve" Height="175" Margin="0,2,0,8"/>
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="快捷曲线:" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <Button Content="静音" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetQuiet_Click"/>
+                                        <Button Content="安静" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetQuiet_Click"/>
                                         <Button Content="均衡" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetBalanced_Click"/>
-                                        <Button Content="狂暴" Style="{StaticResource DarkButton}" Padding="9,3" Click="FanCurvePresetPerf_Click"/>
+                                        <Button Content="强力" Style="{StaticResource DarkButton}" Padding="9,3" Click="FanCurvePresetPerf_Click"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

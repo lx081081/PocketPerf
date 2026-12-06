@@ -623,46 +623,57 @@ public final class Models {
     public static final class FanConfig {
         public String mode = "auto"; // auto | manual | curve
         public int manualPct = 50;
+        public int maxPct = 100; // user ceiling (20..100%) applied across curve & manual modes
         public List<FanPoint> curve = defaultBalancedCurve();
 
         public static List<FanPoint> defaultBalancedCurve() {
             List<FanPoint> list = new ArrayList<>();
-            list.add(new FanPoint(38, 0));
-            list.add(new FanPoint(48, 36));
-            list.add(new FanPoint(58, 62));
-            list.add(new FanPoint(66, 84));
-            list.add(new FanPoint(74, 100));
+            list.add(new FanPoint(44, 0));
+            list.add(new FanPoint(55, 22));
+            list.add(new FanPoint(66, 38));
+            list.add(new FanPoint(76, 55));
+            list.add(new FanPoint(86, 74));
             return list;
         }
 
         public static List<FanPoint> defaultQuietCurve() {
             List<FanPoint> list = new ArrayList<>();
-            list.add(new FanPoint(42, 0));
-            list.add(new FanPoint(54, 24));
-            list.add(new FanPoint(64, 46));
-            list.add(new FanPoint(73, 72));
-            list.add(new FanPoint(82, 95));
+            list.add(new FanPoint(48, 0));
+            list.add(new FanPoint(58, 16));
+            list.add(new FanPoint(68, 28));
+            list.add(new FanPoint(78, 42));
+            list.add(new FanPoint(88, 58));
             return list;
         }
 
         public static List<FanPoint> defaultPerformanceCurve() {
             List<FanPoint> list = new ArrayList<>();
-            list.add(new FanPoint(35, 35));
-            list.add(new FanPoint(45, 58));
-            list.add(new FanPoint(54, 78));
-            list.add(new FanPoint(62, 92));
-            list.add(new FanPoint(68, 100));
+            list.add(new FanPoint(42, 12));
+            list.add(new FanPoint(52, 32));
+            list.add(new FanPoint(64, 52));
+            list.add(new FanPoint(74, 72));
+            list.add(new FanPoint(84, 92));
             return list;
+        }
+
+        public static boolean curvesEqual(List<FanPoint> a, List<FanPoint> b) {
+            if (a == null || b == null || a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); i++) {
+                FanPoint pa = a.get(i);
+                FanPoint pb = b.get(i);
+                if (pa.tempC != pb.tempC || pa.pct != pb.pct) return false;
+            }
+            return true;
         }
 
         /**
          * Combines SoC temp and board/skin temp into an effective curve input so active cooling ramps up
-         * BEFORE Qualcomm's ~50C skin sensor trips thermal_pwrlevel.
+         * gently once chassis skin genuinely warms above 38C without spinning loudly at idle.
          */
         public static double computeEffectiveFanTemp(double socTempC, double skinTempC) {
             double eff = socTempC;
-            if (skinTempC > 30.0 && skinTempC < 100.0) {
-                double skinEquiv = 40.0 + (skinTempC - 36.0) * 3.0;
+            if (skinTempC > 38.0 && skinTempC < 100.0) {
+                double skinEquiv = 45.0 + (skinTempC - 38.0) * 2.5;
                 if (skinEquiv > eff) eff = skinEquiv;
             }
             return eff;
@@ -672,6 +683,7 @@ public final class Models {
             FanConfig f = new FanConfig();
             f.mode = mode;
             f.manualPct = manualPct;
+            f.maxPct = clamp(maxPct, 20, 100);
             f.curve = new ArrayList<>();
             for (FanPoint p : curve) f.curve.add(new FanPoint(p.tempC, p.pct));
             return f;
@@ -681,6 +693,7 @@ public final class Models {
             Map<String, Object> m = JsonUtil.obj();
             m.put("mode", mode);
             m.put("manualPct", manualPct);
+            m.put("maxPct", clamp(maxPct, 20, 100));
             List<Object> pts = new ArrayList<>();
             for (FanPoint p : curve) pts.add(p.toMap());
             m.put("curve", pts);
@@ -691,7 +704,8 @@ public final class Models {
             FanConfig f = new FanConfig();
             if (m == null) return f;
             f.mode = JsonUtil.str(m, "mode", "auto");
-            f.manualPct = JsonUtil.numInt(m, "manualPct", 50);
+            f.manualPct = clamp(JsonUtil.numInt(m, "manualPct", 50), 0, 100);
+            f.maxPct = clamp(JsonUtil.numInt(m, "maxPct", 100), 20, 100);
             List<Object> pts = JsonUtil.list(m, "curve");
             if (pts != null && !pts.isEmpty()) {
                 f.curve = new ArrayList<>();

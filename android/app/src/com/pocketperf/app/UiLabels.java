@@ -162,10 +162,10 @@ public final class UiLabels {
         if ("auto".equalsIgnoreCase(mode)) return "auto";
         if ("manual".equalsIgnoreCase(mode)) return "manual";
         if (curve == null || curve.isEmpty()) return "balanced";
-        int midPct = Models.evaluateFanCurve(curve, 58.0);
-        if (midPct <= 45) return "quiet";
-        if (midPct >= 75) return "performance";
-        return "balanced";
+        if (Models.FanConfig.curvesEqual(curve, Models.FanConfig.defaultQuietCurve())) return "quiet";
+        if (Models.FanConfig.curvesEqual(curve, Models.FanConfig.defaultBalancedCurve())) return "balanced";
+        if (Models.FanConfig.curvesEqual(curve, Models.FanConfig.defaultPerformanceCurve())) return "performance";
+        return "custom";
     }
 
     public static String formatFanMode(String mode, List<Models.FanPoint> curve) {
@@ -176,6 +176,7 @@ public final class UiLabels {
             case "quiet": return "安静优先";
             case "performance": return "强力降温";
             case "balanced": return "均衡散热";
+            case "custom": return "自定义曲线";
             default: return "智能曲线";
         }
     }

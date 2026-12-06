@@ -210,10 +210,15 @@ public final class DaemonClient {
     }
 
     public void setFan(String mode, int manualPct, List<Models.FanPoint> curve) {
+        setFan(mode, manualPct, 100, curve);
+    }
+
+    public void setFan(String mode, int manualPct, int maxPct, List<Models.FanPoint> curve) {
         Map<String, Object> m = JsonUtil.obj();
         m.put("type", "set_fan");
         m.put("mode", mode);
         m.put("manualPct", manualPct);
+        m.put("maxPct", Models.clamp(maxPct, 20, 100));
         if (curve != null) {
             List<Object> pts = new ArrayList<>();
             for (Models.FanPoint p : curve) pts.add(p.toMap());

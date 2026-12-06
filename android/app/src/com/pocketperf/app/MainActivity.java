@@ -113,12 +113,17 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private TextView presetGuideTv;
     private String currentPreset = "";
 
-    private TextView fanTitleTv, fanRpmTv, fanManualValTv;
-    private LinearLayout fanManualRow;
-    private SeekBar fanManualSeek;
-    private TextView btnFanAuto, btnFanQuiet, btnFanBalanced, btnFanPerf, btnFanManual;
+    private TextView fanTitleTv, fanRpmTv, fanManualValTv, fanMaxCapValTv;
+    private LinearLayout fanManualRow, fanCapRow, fanCustomBox;
+    private SeekBar fanManualSeek, fanMaxCapSeek;
+    private FanCurveView fanCurveView;
+    private final List<FanPointViews> fanPointViews = new ArrayList<>();
+    private TextView btnFanAuto, btnFanQuiet, btnFanBalanced, btnFanPerf, btnFanCustom, btnFanManual;
     private String currentFanMode = "auto";
+    private int currentFanMaxPct = 100;
+    private boolean fanCustomOpen = false;
     private List<Models.FanPoint> currentFanCurve = Models.FanConfig.defaultBalancedCurve();
+    private List<Models.FanPoint> savedCustomFanCurve = null;
 
     private Switch swThermalRelax, swThermalCruise, swThermalAutoRecover;
     private TextView thermalStatePill, thermalSafetySocVal, thermalSafetyBatVal, thermalCruiseSocVal, thermalCruisePowerVal;
@@ -163,6 +168,12 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         Spinner govSpin;
         Switch lockSw;
         String boundGovernor = "";
+    }
+
+    private static final class FanPointViews {
+        TextView tempTv;
+        SeekBar pctSeek;
+        TextView pctTv;
     }
 
     private static final class AppChoice implements Comparable<AppChoice> {
@@ -572,7 +583,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
         root.addView(presetCard);
 
-        // Card 2: Simple Fan Control (5 intuitive buttons; manual slider hidden unless manual mode!)
+        // Card 2: Fan Control (6 modes including Custom Curve + Speed Ceiling!)
         LinearLayout fanCard = makeWhiteCardWithTopMargin(8);
         fanCard.setPadding(dp(16), dp(11), dp(16), dp(11));
         LinearLayout fHead = new LinearLayout(this);
@@ -601,25 +612,58 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         btnFanQuiet = spaced(makeSoftButton("安静优先", v -> applyFanCurvePreset(Models.FanConfig.defaultQuietCurve())), 6);
         btnFanBalanced = spaced(makeSoftButton("均衡散热", v -> applyFanCurvePreset(Models.FanConfig.defaultBalancedCurve())), 6);
         btnFanPerf = spaced(makeSoftButton("强力降温", v -> applyFanCurvePreset(Models.FanConfig.defaultPerformanceCurve())), 6);
+        btnFanCustom = spaced(makeSoftButton("自定义曲线", v -> openCustomFanMode()), 6);
         btnFanManual = spaced(makeSoftButton("手动定速", v -> setFanMode("manual")), 6);
         fModes.addView(btnFanAuto);
         fModes.addView(btnFanQuiet);
         fModes.addView(btnFanBalanced);
         fModes.addView(btnFanPerf);
+        fModes.addView(btnFanCustom);
         fModes.addView(btnFanManual);
         fScroll.addView(fModes);
         fanCard.addView(fScroll);
 
+        // Fan speed ceiling slider (visible for all controlled modes: quiet/balanced/perf/custom/manual)
+        fanCapRow = new LinearLayout(this);
+        fanCapRow.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams fcrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fcrlp.topMargin = dp(4);
+        fanCapRow.setLayoutParams(fcrlp);
+        fanMaxCapSeek = makeBlueSeekBar(80); // 20..100%
+        fanMaxCapSeek.setProgress(80); // 100% (unlimited)
+        fanMaxCapValTv = addSliderRow(fanCapRow, "转速上限", fanMaxCapSeek);
+        fanMaxCapValTv.setText("不限");
+        fanMaxCapSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
+                int cap = 20 + p;
+                currentFanMaxPct = cap;
+                fanMaxCapValTv.setText(cap >= 100 ? "不限" : (cap + "%"));
+                if (fanCurveView != null) fanCurveView.setMaxPct(cap);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                activeDraggingSeekBar = null;
+                if (!suppressUi) {
+                    currentFanMaxPct = 20 + sb.getProgress();
+                    pushFanToDaemon();
+                }
+            }
+        });
+        fanCapRow.setVisibility(View.GONE);
+        fanCard.addView(fanCapRow);
+
+        // Manual fixed fan speed slider (visible only in manual mode)
         fanManualRow = new LinearLayout(this);
         fanManualRow.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams fmrlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fmrlp.topMargin = dp(4);
+        fmrlp.topMargin = dp(2);
         fanManualRow.setLayoutParams(fmrlp);
         fanManualSeek = makeBlueSeekBar(100);
-        fanManualSeek.setProgress(50);
+        fanManualSeek.setProgress(40);
         fanManualValTv = addSliderRow(fanManualRow, "固定转速", fanManualSeek);
-        fanManualValTv.setText("50%");
+        fanManualValTv.setText("40%");
         fanManualSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { fanManualValTv.setText(p + "%"); }
             @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
@@ -627,13 +671,133 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 activeDraggingSeekBar = null;
                 if (!suppressUi) {
                     currentFanMode = "manual";
+                    fanCustomOpen = false;
                     updateFanModeHighlight();
-                    client.setFan("manual", sb.getProgress(), currentFanCurve);
+                    pushFanToDaemon();
                 }
             }
         });
         fanManualRow.setVisibility(View.GONE);
         fanCard.addView(fanManualRow);
+
+        // Inline Custom Fan Curve Editor (visible when "自定义曲线" is active)
+        fanCustomBox = new LinearLayout(this);
+        fanCustomBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams fcblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fcblp.topMargin = dp(8);
+        fanCustomBox.setLayoutParams(fcblp);
+
+        LinearLayout customHead = new LinearLayout(this);
+        customHead.setOrientation(LinearLayout.HORIZONTAL);
+        customHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView customHint = new TextView(this);
+        customHint.setText("拖动曲线圆点或微调下方温度/转速点（自动受「转速上限」限制）");
+        customHint.setTextColor(COL_MUTED);
+        customHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        customHint.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        customHead.addView(customHint);
+        customHead.addView(spaced(makeSoftButton("套用静音", v -> seedCustomCurve(Models.FanConfig.defaultQuietCurve())), 6));
+        customHead.addView(spaced(makeSoftButton("套用均衡", v -> seedCustomCurve(Models.FanConfig.defaultBalancedCurve())), 6));
+        fanCustomBox.addView(customHead);
+
+        fanCurveView = new FanCurveView(this);
+        LinearLayout.LayoutParams cvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(132));
+        cvlp.topMargin = dp(6);
+        cvlp.bottomMargin = dp(4);
+        fanCurveView.setLayoutParams(cvlp);
+        fanCurveView.setListener((curve, finalCommit) -> {
+            currentFanCurve = curve;
+            savedCustomFanCurve = copyCurve(curve);
+            syncCustomPointRowsFromCurve();
+            if (finalCommit && !suppressUi) {
+                currentFanMode = "curve";
+                fanCustomOpen = true;
+                updateFanModeHighlight();
+                pushFanToDaemon();
+            }
+        });
+        fanCustomBox.addView(fanCurveView);
+
+        fanPointViews.clear();
+        for (int idx = 0; idx < 5; idx++) {
+            final int ptIdx = idx;
+            LinearLayout pr = new LinearLayout(this);
+            pr.setOrientation(LinearLayout.HORIZONTAL);
+            pr.setGravity(Gravity.CENTER_VERTICAL);
+            pr.setPadding(0, dp(2), 0, dp(2));
+
+            TextView ptLbl = new TextView(this);
+            ptLbl.setText("点" + (idx + 1));
+            ptLbl.setTextColor(COL_MUTED);
+            ptLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            ptLbl.setLayoutParams(new LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT));
+            pr.addView(ptLbl);
+
+            TextView btnMinus = makeMiniStepButton("-", v -> stepCustomCurveTemp(ptIdx, -2));
+            pr.addView(btnMinus);
+
+            TextView tempTv = new TextView(this);
+            tempTv.setText("50°C");
+            tempTv.setTextColor(COL_TEXT);
+            tempTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            tempTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tempTv.setGravity(Gravity.CENTER);
+            tempTv.setLayoutParams(new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
+            pr.addView(tempTv);
+
+            TextView btnPlus = makeMiniStepButton("+", v -> stepCustomCurveTemp(ptIdx, +2));
+            pr.addView(btnPlus);
+
+            SeekBar pctSeek = makeBlueSeekBar(100);
+            LinearLayout.LayoutParams ptSeekLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ptSeekLp.leftMargin = dp(8);
+            ptSeekLp.rightMargin = dp(6);
+            pctSeek.setLayoutParams(ptSeekLp);
+            pr.addView(pctSeek);
+
+            TextView pctTv = new TextView(this);
+            pctTv.setText("30%");
+            pctTv.setTextColor(COL_TEXT);
+            pctTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            pctTv.setGravity(Gravity.END);
+            pctTv.setLayoutParams(new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT));
+            pr.addView(pctTv);
+
+            FanPointViews fpv = new FanPointViews();
+            fpv.tempTv = tempTv;
+            fpv.pctSeek = pctSeek;
+            fpv.pctTv = pctTv;
+            fanPointViews.add(fpv);
+
+            pctSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
+                    pctTv.setText(p + "%");
+                    if (u && ptIdx < currentFanCurve.size()) {
+                        currentFanCurve.get(ptIdx).pct = p;
+                        savedCustomFanCurve = copyCurve(currentFanCurve);
+                        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
+                    }
+                }
+                @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
+                @Override public void onStopTrackingTouch(SeekBar sb) {
+                    activeDraggingSeekBar = null;
+                    if (!suppressUi && ptIdx < currentFanCurve.size()) {
+                        currentFanCurve.get(ptIdx).pct = sb.getProgress();
+                        savedCustomFanCurve = copyCurve(currentFanCurve);
+                        currentFanMode = "curve";
+                        fanCustomOpen = true;
+                        updateFanModeHighlight();
+                        pushFanToDaemon();
+                    }
+                }
+            });
+            fanCustomBox.addView(pr);
+        }
+        fanCustomBox.setVisibility(View.GONE);
+        fanCard.addView(fanCustomBox);
         root.addView(fanCard);
 
         // Card 3: Simple Anti-Throttle Thermal Protection (1 toggle, plain explanation)
@@ -1275,8 +1439,11 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         kpiGpuSub.setText(String.format(Locale.US, "负载 %.0f%% · 上限 %d MHz", s.gpuLoadPct, s.gpuMaxMhz));
 
         kpiFan.setText(s.fan.rpm > 0 ? (s.fan.rpm + " 转") : (s.fan.pct + "%"));
-        kpiFanSub.setText(String.format(Locale.US, "转速 %d%% · %s",
-                s.fan.pct, UiLabels.formatFanMode(s.fan.mode, currentFanCurve)));
+        String fanCapSub = (!"auto".equalsIgnoreCase(currentFanMode) && currentFanMaxPct < 100)
+                ? (" · 上限 " + currentFanMaxPct + "%")
+                : "";
+        kpiFanSub.setText(String.format(Locale.US, "转速 %d%% · %s%s",
+                s.fan.pct, UiLabels.formatFanMode(s.fan.mode, currentFanCurve), fanCapSub));
 
         kpiRam.setText(String.format(Locale.US, "%.1f/%.0f GB", s.ramUsedMb / 1024.0, s.ramTotalMb / 1024.0));
         kpiRamSub.setText("智能稳帧：" + UiLabels.formatAutoTdpStatus(s.autoTdpStatus, true));
@@ -1310,7 +1477,15 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             clusterViewsList.get(i).liveTv.setText(String.format(Locale.US, "%d MHz (%.0f%%)%s", ct.curKhz / 1000, ct.loadPct, tPart));
         }
         gpuLiveTv.setText(String.format(Locale.US, "%d MHz (%.0f%%)", s.gpuCurMhz, s.gpuLoadPct));
-        fanRpmTv.setText(String.format(Locale.US, "%d 转/分 (%d%%)", s.fan.rpm, s.fan.pct));
+        String rpmCapPart = (!"auto".equalsIgnoreCase(currentFanMode) && currentFanMaxPct < 100)
+                ? (" · 上限 " + currentFanMaxPct + "%")
+                : "";
+        fanRpmTv.setText(String.format(Locale.US, "%d 转/分 (%d%%%s)", s.fan.rpm, s.fan.pct, rpmCapPart));
+        if (fanCurveView != null) {
+            double baseSoc = s.tempsC.soc > 5.0 ? s.tempsC.soc : s.tempsC.battery;
+            double effT = Models.FanConfig.computeEffectiveFanTemp(baseSoc, s.tempsC.skin);
+            fanCurveView.setLiveTemp((float) effT);
+        }
         autoTdpStatusTv.setText("当前状态：" + UiLabels.formatAutoTdpStatus(s.autoTdpStatus, false));
         btnRecordTop.setText(s.recording ? ("■ " + s.recordElapsedSec + "s") : "● 测帧录制");
         setPillStyle(btnRecordTop, s.recording ? COL_RED_SOFT : COL_CHIP_BG,
@@ -1402,11 +1577,27 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             if (fan != null) {
                 Models.FanConfig fc = Models.FanConfig.fromMap(fan);
                 currentFanMode = fc.mode;
-                currentFanCurve = fc.curve;
+                currentFanMaxPct = Models.clamp(fc.maxPct, 20, 100);
+                currentFanCurve = copyCurve(fc.curve);
+                if ("custom".equals(UiLabels.detectFanPreset(fc.mode, fc.curve))) {
+                    savedCustomFanCurve = copyCurve(fc.curve);
+                    fanCustomOpen = true;
+                } else if (!"curve".equalsIgnoreCase(fc.mode)) {
+                    fanCustomOpen = false;
+                }
                 if (activeDraggingSeekBar != fanManualSeek) {
                     fanManualSeek.setProgress(fc.manualPct);
                     fanManualValTv.setText(fc.manualPct + "%");
                 }
+                if (activeDraggingSeekBar != fanMaxCapSeek) {
+                    fanMaxCapSeek.setProgress(Models.clamp(currentFanMaxPct - 20, 0, 80));
+                    fanMaxCapValTv.setText(currentFanMaxPct >= 100 ? "不限" : (currentFanMaxPct + "%"));
+                }
+                if (fanCurveView != null) {
+                    fanCurveView.setMaxPct(currentFanMaxPct);
+                    fanCurveView.setCurve(currentFanCurve);
+                }
+                syncCustomPointRowsFromCurve();
                 updateFanModeHighlight();
             }
 
@@ -1647,28 +1838,130 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         client.setGpu(minH, maxH, "", swGpuLock.isChecked());
     }
 
+    private static List<Models.FanPoint> copyCurve(List<Models.FanPoint> src) {
+        List<Models.FanPoint> out = new ArrayList<>();
+        if (src != null) {
+            for (Models.FanPoint p : src) {
+                out.add(new Models.FanPoint(p.tempC, p.pct));
+            }
+        }
+        return out;
+    }
+
+    private void pushFanToDaemon() {
+        client.setFan(currentFanMode, fanManualSeek.getProgress(), currentFanMaxPct, currentFanCurve);
+    }
+
     private void setFanMode(String mode) {
         currentFanMode = mode;
+        fanCustomOpen = false;
         updateFanModeHighlight();
-        client.setFan(mode, fanManualSeek.getProgress(), currentFanCurve);
+        pushFanToDaemon();
     }
 
     private void applyFanCurvePreset(List<Models.FanPoint> curve) {
         currentFanMode = "curve";
-        currentFanCurve = curve;
+        fanCustomOpen = false;
+        currentFanCurve = copyCurve(curve);
+        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
+        syncCustomPointRowsFromCurve();
         updateFanModeHighlight();
-        client.setFan("curve", fanManualSeek.getProgress(), curve);
+        pushFanToDaemon();
+    }
+
+    private void openCustomFanMode() {
+        currentFanMode = "curve";
+        fanCustomOpen = true;
+        if (savedCustomFanCurve != null && !savedCustomFanCurve.isEmpty()) {
+            currentFanCurve = copyCurve(savedCustomFanCurve);
+        } else if (currentFanCurve == null || currentFanCurve.isEmpty()) {
+            currentFanCurve = Models.FanConfig.defaultBalancedCurve();
+        }
+        if (fanCurveView != null) {
+            fanCurveView.setMaxPct(currentFanMaxPct);
+            fanCurveView.setCurve(currentFanCurve);
+        }
+        syncCustomPointRowsFromCurve();
+        updateFanModeHighlight();
+        pushFanToDaemon();
+    }
+
+    private void seedCustomCurve(List<Models.FanPoint> base) {
+        currentFanMode = "curve";
+        fanCustomOpen = true;
+        currentFanCurve = copyCurve(base);
+        savedCustomFanCurve = copyCurve(base);
+        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
+        syncCustomPointRowsFromCurve();
+        updateFanModeHighlight();
+        pushFanToDaemon();
+    }
+
+    private void stepCustomCurveTemp(int idx, int deltaC) {
+        if (currentFanCurve == null || idx < 0 || idx >= currentFanCurve.size()) return;
+        int minT = idx > 0 ? currentFanCurve.get(idx - 1).tempC + 2 : 30;
+        int maxT = idx < currentFanCurve.size() - 1 ? currentFanCurve.get(idx + 1).tempC - 2 : 95;
+        currentFanCurve.get(idx).tempC = Models.clamp(currentFanCurve.get(idx).tempC + deltaC, minT, maxT);
+        savedCustomFanCurve = copyCurve(currentFanCurve);
+        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
+        syncCustomPointRowsFromCurve();
+        currentFanMode = "curve";
+        fanCustomOpen = true;
+        updateFanModeHighlight();
+        pushFanToDaemon();
+    }
+
+    private void syncCustomPointRowsFromCurve() {
+        if (currentFanCurve == null) return;
+        boolean prev = suppressUi;
+        suppressUi = true;
+        try {
+            for (int i = 0; i < fanPointViews.size() && i < currentFanCurve.size(); i++) {
+                Models.FanPoint pt = currentFanCurve.get(i);
+                FanPointViews fpv = fanPointViews.get(i);
+                fpv.tempTv.setText(pt.tempC + "°C");
+                if (activeDraggingSeekBar != fpv.pctSeek) {
+                    fpv.pctSeek.setProgress(Models.clamp(pt.pct, 0, 100));
+                }
+                fpv.pctTv.setText(pt.pct + "%");
+            }
+        } finally {
+            suppressUi = prev;
+        }
+    }
+
+    private TextView makeMiniStepButton(String text, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(COL_TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setFocusable(true);
+        tv.setClickable(true);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(26), dp(26)));
+        setFocusablePillStyle(tv, COL_CHIP_BG, COL_BORDER);
+        tv.setOnClickListener(onClick);
+        return tv;
     }
 
     private void updateFanModeHighlight() {
-        String active = UiLabels.detectFanPreset(currentFanMode, currentFanCurve);
-        styleToggleChip(btnFanAuto, "auto".equals(active));
-        styleToggleChip(btnFanQuiet, "quiet".equals(active));
-        styleToggleChip(btnFanBalanced, "balanced".equals(active));
-        styleToggleChip(btnFanPerf, "performance".equals(active));
-        styleToggleChip(btnFanManual, "manual".equals(active));
+        String detected = UiLabels.detectFanPreset(currentFanMode, currentFanCurve);
+        boolean isCustom = "custom".equals(detected) || (fanCustomOpen && "curve".equalsIgnoreCase(currentFanMode));
+        styleToggleChip(btnFanAuto, "auto".equals(detected));
+        styleToggleChip(btnFanQuiet, !isCustom && "quiet".equals(detected));
+        styleToggleChip(btnFanBalanced, !isCustom && "balanced".equals(detected));
+        styleToggleChip(btnFanPerf, !isCustom && "performance".equals(detected));
+        styleToggleChip(btnFanCustom, isCustom);
+        styleToggleChip(btnFanManual, "manual".equals(detected));
+        if (fanCapRow != null) {
+            fanCapRow.setVisibility("auto".equals(detected) ? View.GONE : View.VISIBLE);
+        }
         if (fanManualRow != null) {
-            fanManualRow.setVisibility("manual".equals(active) ? View.VISIBLE : View.GONE);
+            fanManualRow.setVisibility("manual".equals(detected) ? View.VISIBLE : View.GONE);
+        }
+        if (fanCustomBox != null) {
+            fanCustomBox.setVisibility(isCustom ? View.VISIBLE : View.GONE);
         }
     }
 

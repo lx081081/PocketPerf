@@ -176,6 +176,7 @@ public sealed class FanConfig
 {
     [JsonPropertyName("mode")] public string Mode { get; set; } = "auto";
     [JsonPropertyName("manualPct")] public int ManualPct { get; set; } = 50;
+    [JsonPropertyName("maxPct")] public int MaxPct { get; set; } = 100;
     [JsonPropertyName("curve")] public List<FanPoint> Curve { get; set; } = new();
 }
 

@@ -23,6 +23,9 @@ public sealed class FanCurveEditor : FrameworkElement
     private static readonly Pen GridPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(226, 232, 240))), 1) { DashStyle = DashStyles.Dot });
     private static readonly Pen BorderPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(229, 233, 240))), 1));
     private static readonly Pen CurvePen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(37, 99, 235))), 2.5));
+    private static readonly Pen RawCurvePen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(110, 37, 99, 235))), 1.6) { DashStyle = DashStyles.Dash });
+    private static readonly Pen CapLinePen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(217, 119, 6))), 1.7) { DashStyle = DashStyles.Dash });
+    private static readonly SolidColorBrush CapTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(180, 83, 9)));
     private static readonly Pen LiveTempPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(220, 38, 38))), 1.5) { DashStyle = DashStyles.Dash });
     private static readonly SolidColorBrush HandleFill = Freeze(new SolidColorBrush(Colors.White));
     private static readonly Pen HandleStroke = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(37, 99, 235))), 2.4));
@@ -33,14 +36,15 @@ public sealed class FanCurveEditor : FrameworkElement
 
     private List<FanPoint> _points = new()
     {
-        new FanPoint { TempC = 38, Pct = 0 },
-        new FanPoint { TempC = 48, Pct = 36 },
-        new FanPoint { TempC = 58, Pct = 62 },
-        new FanPoint { TempC = 66, Pct = 84 },
-        new FanPoint { TempC = 74, Pct = 100 }
+        new FanPoint { TempC = 44, Pct = 0 },
+        new FanPoint { TempC = 55, Pct = 22 },
+        new FanPoint { TempC = 66, Pct = 38 },
+        new FanPoint { TempC = 76, Pct = 55 },
+        new FanPoint { TempC = 86, Pct = 74 }
     };
 
     private double _liveTempC;
+    private int _maxPct = 100;
     private int _dragIdx = -1;
 
     public event Action<List<FanPoint>>? CurveCommitted;
@@ -69,6 +73,35 @@ public sealed class FanCurveEditor : FrameworkElement
     {
         _liveTempC = tempC;
         InvalidateVisual();
+    }
+
+    public void SetMaxPct(int maxPct)
+    {
+        int clamped = Math.Clamp(maxPct, 20, 100);
+        if (_maxPct != clamped)
+        {
+            _maxPct = clamped;
+            InvalidateVisual();
+        }
+    }
+
+    private double EvaluateCurve(double tempC)
+    {
+        if (_points.Count == 0) return 0;
+        if (tempC <= _points[0].TempC) return Math.Clamp(_points[0].Pct, 0, 100);
+        if (tempC >= _points[^1].TempC) return Math.Clamp(_points[^1].Pct, 0, 100);
+        for (int i = 0; i < _points.Count - 1; i++)
+        {
+            var a = _points[i];
+            var b = _points[i + 1];
+            if (tempC >= a.TempC && tempC <= b.TempC)
+            {
+                if (b.TempC == a.TempC) return b.Pct;
+                double t = (tempC - a.TempC) / (double)(b.TempC - a.TempC);
+                return a.Pct + t * (b.Pct - a.Pct);
+            }
+        }
+        return _points[^1].Pct;
     }
 
     private Rect GetPlotRect() => new(PadL, PadT, Math.Max(20, ActualWidth - PadL - PadR), Math.Max(20, ActualHeight - PadT - PadB));
@@ -146,28 +179,44 @@ public sealed class FanCurveEditor : FrameworkElement
 
         if (_points.Count >= 2)
         {
+            if (_maxPct < 100)
+            {
+                var rawGeo = new StreamGeometry();
+                using (var rc = rawGeo.Open())
+                {
+                    var pFirst = ToScreen(plot, _points[0].TempC, _points[0].Pct);
+                    rc.BeginFigure(new Point(plot.Left, pFirst.Y), false, false);
+                    foreach (var pt in _points) rc.LineTo(ToScreen(plot, pt.TempC, pt.Pct), true, true);
+                    var pLast = ToScreen(plot, _points[^1].TempC, _points[^1].Pct);
+                    rc.LineTo(new Point(plot.Right, pLast.Y), true, true);
+                }
+                rawGeo.Freeze();
+                dc.DrawGeometry(null, RawCurvePen, rawGeo);
+            }
+
             var lineGeo = new StreamGeometry();
             var fillGeo = new StreamGeometry();
             using (var lc = lineGeo.Open())
             using (var fc = fillGeo.Open())
             {
-                var pFirst = ToScreen(plot, _points[0].TempC, _points[0].Pct);
-                var pStart = new Point(plot.Left, pFirst.Y);
-                lc.BeginFigure(pStart, false, false);
-                fc.BeginFigure(new Point(plot.Left, plot.Bottom), true, true);
-                fc.LineTo(pStart, false, false);
-
-                foreach (var pt in _points)
+                const int steps = 70;
+                for (int s = 0; s <= steps; s++)
                 {
-                    var sp = ToScreen(plot, pt.TempC, pt.Pct);
-                    lc.LineTo(sp, true, true);
-                    fc.LineTo(sp, false, false);
+                    double t = MinTemp + (MaxTemp - MinTemp) * s / steps;
+                    double pEff = Math.Min(EvaluateCurve(t), _maxPct);
+                    var sp = ToScreen(plot, t, pEff);
+                    if (s == 0)
+                    {
+                        lc.BeginFigure(sp, false, false);
+                        fc.BeginFigure(new Point(plot.Left, plot.Bottom), true, true);
+                        fc.LineTo(sp, false, false);
+                    }
+                    else
+                    {
+                        lc.LineTo(sp, true, true);
+                        fc.LineTo(sp, false, false);
+                    }
                 }
-
-                var pLast = ToScreen(plot, _points[^1].TempC, _points[^1].Pct);
-                var pEnd = new Point(plot.Right, pLast.Y);
-                lc.LineTo(pEnd, true, true);
-                fc.LineTo(pEnd, false, false);
                 fc.LineTo(new Point(plot.Right, plot.Bottom), false, false);
             }
             lineGeo.Freeze();
@@ -179,6 +228,14 @@ public sealed class FanCurveEditor : FrameworkElement
             fillBrush.Freeze();
             dc.DrawGeometry(fillBrush, null, fillGeo);
             dc.DrawGeometry(null, CurvePen, lineGeo);
+        }
+
+        if (_maxPct < 100)
+        {
+            double cy = plot.Bottom - (_maxPct / 100.0) * plot.Height;
+            dc.DrawLine(CapLinePen, new Point(plot.Left, cy), new Point(plot.Right, cy));
+            var capTxt = MakeText($"上限 {_maxPct}%", 10, CapTextBrush, dpi);
+            dc.DrawText(capTxt, new Point(plot.Right - capTxt.Width - 4, Math.Max(plot.Top + 2, cy - capTxt.Height - 2)));
         }
 
         if (_liveTempC >= MinTemp && _liveTempC <= MaxTemp)

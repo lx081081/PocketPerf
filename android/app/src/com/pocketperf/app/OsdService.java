@@ -74,7 +74,9 @@ public final class OsdService extends Service implements DaemonClient.Listener {
     private int thermalCruiseSocTempC = 88;
     private double thermalCruiseMaxPowerW = 17.5;
     private boolean thermalAutoRecover = true;
-    private List<Models.FanPoint> currentFanCurve = Models.FanConfig.defaultPerformanceCurve();
+    private List<Models.FanPoint> currentFanCurve = Models.FanConfig.defaultBalancedCurve();
+    private int currentFanManualPct = 50;
+    private int currentFanMaxPct = 100;
     private int gpuFreqIdx = -1;
     private boolean lastRecState = false;
 
@@ -262,9 +264,9 @@ public final class OsdService extends Service implements DaemonClient.Listener {
         box.addView(r2);
 
         LinearLayout r3 = makeRow();
-        r3.addView(makeChip("风:安静", false, v -> client.setFan("curve", 50, Models.FanConfig.defaultQuietCurve())));
-        r3.addView(makeChip("风:均衡", false, v -> client.setFan("curve", 50, Models.FanConfig.defaultBalancedCurve())));
-        r3.addView(makeChip("风:满速", false, v -> client.setFan("manual", 100, currentFanCurve)));
+        r3.addView(makeChip("风:安静", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultQuietCurve())));
+        r3.addView(makeChip("风:均衡", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultBalancedCurve())));
+        r3.addView(makeChip("风:强力", false, v -> client.setFan("curve", currentFanManualPct, currentFanMaxPct, Models.FanConfig.defaultPerformanceCurve())));
         r3.addView(makeChip("显卡-", false, v -> stepGpu(-1)));
         r3.addView(makeChip("显卡+", false, v -> stepGpu(1)));
         box.addView(r3);
@@ -406,6 +408,8 @@ public final class OsdService extends Service implements DaemonClient.Listener {
         Map<String, Object> fan = JsonUtil.map(state, "fan");
         if (fan != null) {
             Models.FanConfig fc = Models.FanConfig.fromMap(fan);
+            currentFanManualPct = fc.manualPct;
+            currentFanMaxPct = fc.maxPct;
             if (fc.curve != null && !fc.curve.isEmpty()) {
                 currentFanCurve = fc.curve;
             }
