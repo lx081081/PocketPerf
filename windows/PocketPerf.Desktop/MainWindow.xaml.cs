@@ -1257,6 +1257,21 @@ public partial class MainWindow : Window
         PageSessions.Visibility = NavSessions.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void TuningSubTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not string tagStr) return;
+        int idx = int.TryParse(tagStr, out var i) ? i : 0;
+        TuningSubPresetThermal.Visibility = idx == 0 ? Visibility.Visible : Visibility.Collapsed;
+        TuningSubFanTdp.Visibility = idx == 1 ? Visibility.Visible : Visibility.Collapsed;
+        TuningSubCpuGpu.Visibility = idx == 2 ? Visibility.Visible : Visibility.Collapsed;
+
+        var primaryStyle = (Style)FindResource("PrimaryButton");
+        var darkStyle = (Style)FindResource("DarkButton");
+        BtnTuningSub0.Style = idx == 0 ? primaryStyle : darkStyle;
+        BtnTuningSub1.Style = idx == 1 ? primaryStyle : darkStyle;
+        BtnTuningSub2.Style = idx == 2 ? primaryStyle : darkStyle;
+    }
+
     private static int ClosestIndex(List<int> list, int val)
     {
         if (list.Count == 0) return 0;

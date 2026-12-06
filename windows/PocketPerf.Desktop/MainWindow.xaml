@@ -222,9 +222,24 @@
                 <controls:TelemetryChart x:Name="SysChart" Grid.Row="4"/>
             </Grid>
 
-            <!-- PAGE 2: TUNING, THERMAL, AUTO-TDP & FAN -->
-            <ScrollViewer x:Name="PageTuning" Grid.Column="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                <StackPanel>
+            <!-- PAGE 2: MULTI-LEVEL TUNING (ZERO VERTICAL SCROLL) -->
+            <Grid x:Name="PageTuning" Grid.Column="1" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- Level-2 Sub-Tab Bar -->
+                <Border Grid.Row="0" Style="{StaticResource CardBorder}" Padding="10,8" Margin="0,0,0,10">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="BtnTuningSub0" Content="预设与温控" Style="{StaticResource PrimaryButton}" Padding="16,5" Margin="0,0,8,0" Click="TuningSubTab_Click" Tag="0"/>
+                        <Button x:Name="BtnTuningSub1" Content="风扇与 Auto-TDP" Style="{StaticResource DarkButton}" Padding="16,5" Margin="0,0,8,0" Click="TuningSubTab_Click" Tag="1"/>
+                        <Button x:Name="BtnTuningSub2" Content="CPU / GPU 调频" Style="{StaticResource DarkButton}" Padding="16,5" Click="TuningSubTab_Click" Tag="2"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Sub-page 0: Presets + WALT Scheduler + Thermal Cruise -->
+                <StackPanel x:Name="TuningSubPresetThermal" Grid.Row="1" Visibility="Visible">
                     <!-- Preset Strip + WALT Scheduler + Guard -->
                     <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
                         <StackPanel>
@@ -253,8 +268,8 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- NEW: System Thermal Control Card -->
-                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+                    <!-- System Thermal Control Card -->
+                    <Border Style="{StaticResource CardBorder}">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
@@ -295,9 +310,17 @@
                                        Foreground="{StaticResource TextMuted}" FontSize="11" Margin="0,2,0,0"/>
                         </Grid>
                     </Border>
+                </StackPanel>
+
+                <!-- Sub-page 1: Fan Curve & Ceiling + Auto-TDP -->
+                <Grid x:Name="TuningSubFanTdp" Grid.Row="1" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
 
                     <!-- Auto-TDP Closed-Loop Governor -->
-                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+                    <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
@@ -344,102 +367,111 @@
                         </Grid>
                     </Border>
 
-                    <!-- CPU Clusters + GPU & Fan -->
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.25*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
+                    <!-- Fan Control + Interactive Dual-Temp Curve -->
+                    <Border Grid.Row="1" Style="{StaticResource CardBorder}">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                                <TextBlock x:Name="FanTitleText" DockPanel.Dock="Left" Text="风扇与双温联动曲线（SoC+机身）" FontWeight="Bold" FontSize="14"/>
+                                <TextBlock x:Name="FanLiveRpmText" DockPanel.Dock="Right" Text="-- RPM" FontFamily="Consolas" Foreground="{StaticResource AccentViolet}" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,8">
+                                <RadioButton x:Name="RadFanAuto" Content="原厂自动" GroupName="FanMode" Margin="0,0,14,0" IsChecked="True" Click="FanMode_Changed"/>
+                                <RadioButton x:Name="RadFanManual" Content="手动固定" GroupName="FanMode" Margin="0,0,14,0" Click="FanMode_Changed"/>
+                                <RadioButton x:Name="RadFanCurve" Content="双温联动曲线" GroupName="FanMode" Click="FanMode_Changed"/>
+                            </StackPanel>
+                            <Grid Grid.Row="2" Margin="0,2,0,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="72"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="68"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="转速上限" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                <Slider x:Name="FanMaxCapSlider" Grid.Column="1" Minimum="20" Maximum="100" Value="100"
+                                        ValueChanged="FanMaxCapSlider_ValueChanged" PreviewMouseUp="FanMaxCapSlider_Commit"/>
+                                <TextBlock x:Name="FanMaxCapValText" Grid.Column="2" Text="不限" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                            <Grid Grid.Row="3" Margin="0,2,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="72"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="68"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="手动转速" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                <Slider x:Name="FanManualSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="40"
+                                        ValueChanged="FanManualSlider_ValueChanged" PreviewMouseUp="FanManualSlider_Commit"/>
+                                <TextBlock x:Name="FanManualValText" Grid.Column="2" Text="40%" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                            <controls:FanCurveEditor x:Name="FanCurve" Grid.Row="4" MinHeight="180" Margin="0,2,0,8"/>
+                            <StackPanel Grid.Row="5" Orientation="Horizontal">
+                                <TextBlock Text="快捷曲线:" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <Button Content="安静" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetQuiet_Click"/>
+                                <Button Content="均衡" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetBalanced_Click"/>
+                                <Button Content="强力" Style="{StaticResource DarkButton}" Padding="9,3" Click="FanCurvePresetPerf_Click"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Grid>
 
-                        <StackPanel x:Name="CpuClustersPanel" Grid.Column="0" Margin="0,0,12,0">
-                            <Border Style="{StaticResource CardBorder}">
-                                <TextBlock Text="连接掌机后将自动识别 CPU 核心簇与真实可用频点..." Foreground="{StaticResource TextMuted}"/>
-                            </Border>
-                        </StackPanel>
+                <!-- Sub-page 2: CPU Clusters + GPU Tuning -->
+                <Grid x:Name="TuningSubCpuGpu" Grid.Row="1" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.25*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
 
-                        <StackPanel Grid.Column="1">
-                            <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <TextBlock x:Name="GpuTitleText" DockPanel.Dock="Left" Text="GPU 调频" FontWeight="Bold" FontSize="14"/>
-                                        <CheckBox x:Name="ChkGpuLock" DockPanel.Dock="Right" Content="锁定防覆写" Click="GpuControl_Changed"/>
-                                    </DockPanel>
-                                    <Grid Margin="0,4">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="72"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="76"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="最高频率" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                                        <Slider x:Name="GpuMaxSlider" Grid.Column="1" Minimum="0" Maximum="13" IsSnapToTickEnabled="True" TickFrequency="1"
-                                                ValueChanged="GpuSlider_ValueChanged" PreviewMouseUp="GpuSlider_Commit"/>
-                                        <TextBlock x:Name="GpuMaxValText" Grid.Column="2" Text="-- MHz" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    </Grid>
-                                    <Grid Margin="0,4">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="72"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="76"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="最低频率" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                                        <Slider x:Name="GpuMinSlider" Grid.Column="1" Minimum="0" Maximum="13" IsSnapToTickEnabled="True" TickFrequency="1"
-                                                ValueChanged="GpuSlider_ValueChanged" PreviewMouseUp="GpuSlider_Commit"/>
-                                        <TextBlock x:Name="GpuMinValText" Grid.Column="2" Text="-- MHz" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    </Grid>
-                                    <DockPanel Margin="0,6,0,0">
-                                        <TextBlock Text="调度器:" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <ComboBox x:Name="GpuGovCombo" Width="156" HorizontalAlignment="Left" SelectionChanged="GpuGovCombo_SelectionChanged"/>
-                                        <TextBlock x:Name="GpuLiveText" DockPanel.Dock="Right" Text="当前 -- MHz" FontFamily="Consolas" Foreground="{StaticResource AccentEmerald}" VerticalAlignment="Center"/>
-                                    </DockPanel>
-                                </StackPanel>
-                            </Border>
+                    <StackPanel x:Name="CpuClustersPanel" Grid.Column="0" Margin="0,0,12,0">
+                        <Border Style="{StaticResource CardBorder}">
+                            <TextBlock Text="连接掌机后将自动识别 CPU 核心簇与真实可用频点..." Foreground="{StaticResource TextMuted}"/>
+                        </Border>
+                    </StackPanel>
 
-                            <Border Style="{StaticResource CardBorder}">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <TextBlock x:Name="FanTitleText" DockPanel.Dock="Left" Text="风扇与双温联动曲线（SoC+机身）" FontWeight="Bold" FontSize="14"/>
-                                        <TextBlock x:Name="FanLiveRpmText" DockPanel.Dock="Right" Text="-- RPM" FontFamily="Consolas" Foreground="{StaticResource AccentViolet}" VerticalAlignment="Center"/>
-                                    </DockPanel>
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                        <RadioButton x:Name="RadFanAuto" Content="原厂自动" GroupName="FanMode" Margin="0,0,14,0" IsChecked="True" Click="FanMode_Changed"/>
-                                        <RadioButton x:Name="RadFanManual" Content="手动固定" GroupName="FanMode" Margin="0,0,14,0" Click="FanMode_Changed"/>
-                                        <RadioButton x:Name="RadFanCurve" Content="双温联动曲线" GroupName="FanMode" Click="FanMode_Changed"/>
-                                    </StackPanel>
-                                    <Grid Margin="0,2,0,4">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="72"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="68"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="转速上限" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                                        <Slider x:Name="FanMaxCapSlider" Grid.Column="1" Minimum="20" Maximum="100" Value="100"
-                                                ValueChanged="FanMaxCapSlider_ValueChanged" PreviewMouseUp="FanMaxCapSlider_Commit"/>
-                                        <TextBlock x:Name="FanMaxCapValText" Grid.Column="2" Text="不限" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    </Grid>
-                                    <Grid Margin="0,2,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="72"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="68"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="手动转速" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
-                                        <Slider x:Name="FanManualSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="40"
-                                                ValueChanged="FanManualSlider_ValueChanged" PreviewMouseUp="FanManualSlider_Commit"/>
-                                        <TextBlock x:Name="FanManualValText" Grid.Column="2" Text="40%" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    </Grid>
-                                    <controls:FanCurveEditor x:Name="FanCurve" Height="175" Margin="0,2,0,8"/>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="快捷曲线:" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <Button Content="安静" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetQuiet_Click"/>
-                                        <Button Content="均衡" Style="{StaticResource DarkButton}" Padding="9,3" Margin="0,0,6,0" Click="FanCurvePresetBalanced_Click"/>
-                                        <Button Content="强力" Style="{StaticResource DarkButton}" Padding="9,3" Click="FanCurvePresetPerf_Click"/>
-                                    </StackPanel>
-                                </StackPanel>
-                            </Border>
-                        </StackPanel>
-                    </Grid>
-                </StackPanel>
-            </ScrollViewer>
+                    <StackPanel Grid.Column="1">
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock x:Name="GpuTitleText" DockPanel.Dock="Left" Text="GPU 调频" FontWeight="Bold" FontSize="14"/>
+                                    <CheckBox x:Name="ChkGpuLock" DockPanel.Dock="Right" Content="锁定防覆写" Click="GpuControl_Changed"/>
+                                </DockPanel>
+                                <Grid Margin="0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="72"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="76"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="最高频率" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                    <Slider x:Name="GpuMaxSlider" Grid.Column="1" Minimum="0" Maximum="13" IsSnapToTickEnabled="True" TickFrequency="1"
+                                            ValueChanged="GpuSlider_ValueChanged" PreviewMouseUp="GpuSlider_Commit"/>
+                                    <TextBlock x:Name="GpuMaxValText" Grid.Column="2" Text="-- MHz" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+                                <Grid Margin="0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="72"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="76"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="最低频率" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                    <Slider x:Name="GpuMinSlider" Grid.Column="1" Minimum="0" Maximum="13" IsSnapToTickEnabled="True" TickFrequency="1"
+                                            ValueChanged="GpuSlider_ValueChanged" PreviewMouseUp="GpuSlider_Commit"/>
+                                    <TextBlock x:Name="GpuMinValText" Grid.Column="2" Text="-- MHz" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+                                <DockPanel Margin="0,6,0,0">
+                                    <TextBlock Text="调度器:" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <ComboBox x:Name="GpuGovCombo" Width="156" HorizontalAlignment="Left" SelectionChanged="GpuGovCombo_SelectionChanged"/>
+                                    <TextBlock x:Name="GpuLiveText" DockPanel.Dock="Right" Text="当前 -- MHz" FontFamily="Consolas" Foreground="{StaticResource AccentEmerald}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </Grid>
 
             <!-- PAGE 3: PER-APP PROFILES -->
             <Grid x:Name="PageProfiles" Grid.Column="1" Visibility="Collapsed">

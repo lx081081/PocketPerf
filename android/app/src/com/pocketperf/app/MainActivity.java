@@ -25,7 +25,6 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.Switch;
@@ -108,13 +107,19 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private TextView monitorDetailText;
     private SparklineView mainSparkline;
 
-    // Page 1: Performance Modes, Fan, Thermal & Collapsible Advanced
+    // Page 1: Multi-level Tuning (4 zero-scroll sub-pages: 一键模式 / 散热风扇 / 温控调度 / 芯片微调)
+    private final List<TextView> tuningSubTabs = new ArrayList<>();
+    private final List<View> tuningSubPages = new ArrayList<>();
+    private int currentTuningSubTab = 0;
+
     private final Map<String, TextView> presetButtons = new LinkedHashMap<>();
     private TextView presetGuideTv;
+    private TextView fanQuickSummaryTv;
     private String currentPreset = "";
 
-    private TextView fanTitleTv, fanRpmTv, fanManualValTv, fanMaxCapValTv;
-    private LinearLayout fanManualRow, fanCapRow, fanCustomBox;
+    private TextView fanTitleTv, fanRpmTv, fanManualValTv, fanMaxCapValTv, fanPresetDescTv;
+    private LinearLayout fanCapRow, fanAutoPane, fanManualPane, fanCurvePane, fanPointsCol, fanPresetInfoCol;
+    private LinearLayout fanCustomToolbar;
     private SeekBar fanManualSeek, fanMaxCapSeek;
     private FanCurveView fanCurveView;
     private final List<FanPointViews> fanPointViews = new ArrayList<>();
@@ -129,15 +134,18 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private TextView thermalStatePill, thermalSafetySocVal, thermalSafetyBatVal, thermalCruiseSocVal, thermalCruisePowerVal;
     private SeekBar thermalSafetySocSeek, thermalSafetyBatSeek, thermalCruiseSocSeek, thermalCruisePowerSeek;
 
-    private boolean advancedExpanded = false;
-    private TextView advancedToggleText;
-    private LinearLayout advancedContainer;
-
     private Switch swGuard;
     private TextView guardInfoText;
     private TextView btnSchedStock, btnSchedPrimeBal, btnSchedPrimeAggr;
     private String currentSchedProfile = "stock";
-    private LinearLayout cpuClustersBox;
+
+    // Level-3 Chip Selector inside Sub-page 1-4 (CPU Cluster 0 / Cluster 1 / ... / GPU)
+    private LinearLayout chipSubTabStrip;
+    private FrameLayout chipSubContentBox;
+    private final List<TextView> chipSubTabs = new ArrayList<>();
+    private final List<View> chipSubViews = new ArrayList<>();
+    private int currentChipSubTab = 0;
+    private LinearLayout gpuCardView;
     private final List<ClusterViews> clusterViewsList = new ArrayList<>();
     private TextView gpuTitleTv, gpuMaxValTv, gpuMinValTv, gpuLiveTv;
     private SeekBar gpuMaxSeek, gpuMinSeek;
@@ -152,10 +160,21 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private int selectedTdpFps = 60;
     private String selectedTdpAggr = "balanced";
 
-    // Page 3: Per-Game Profiles & Recordings
+    // Page 3: Multi-level Per-Game Profiles & Recordings (2 sub-pages + pagination, zero scroll)
+    private static final int PROFILES_PER_PAGE = 4;
+    private static final int SESSIONS_PER_PAGE = 5;
+    private final List<TextView> profSubTabs = new ArrayList<>();
+    private final List<View> profSubPages = new ArrayList<>();
     private EditText profilePkgEdit, profileLabelEdit;
-    private LinearLayout profilesListBox;
-    private LinearLayout sessionsListBox;
+    private LinearLayout profilesListBox, profilesPagerRow;
+    private TextView profilesPageInfoTv;
+    private final List<Models.AppProfile> cachedProfiles = new ArrayList<>();
+    private int profilesPageIdx = 0;
+
+    private LinearLayout sessionsListBox, sessionsPagerRow;
+    private TextView sessionsPageInfoTv;
+    private final List<Models.SessionSummary> cachedSessions = new ArrayList<>();
+    private int sessionsPageIdx = 0;
 
     // Page 4: PC Remote Control
     private Switch swLanEnable;
@@ -521,16 +540,68 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         return new TextView[] { v, s };
     }
 
-    // ==================== PAGE 1: PERFORMANCE MODES, FAN & COLLAPSIBLE ADVANCED ====================
+    // ==================== PAGE 1: MULTI-LEVEL TUNING (ZERO VERTICAL SCROLL) ====================
 
     private View buildTuningPage() {
-        ScrollView sv = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Level-2 Sub-Tab Bar
+        LinearLayout subTabBar = makeSubTabBar();
+        tuningSubTabs.clear();
+        tuningSubPages.clear();
+        String[] subTitles = new String[] { "一键模式", "散热风扇", "温控调度", "芯片微调" };
+        for (int i = 0; i < subTitles.length; i++) {
+            final int sIdx = i;
+            TextView tab = makeSubTabChip(subTitles[i], v -> selectTuningSubTab(sIdx));
+            tuningSubTabs.add(tab);
+            subTabBar.addView(i == 0 ? tab : spaced(tab, 8));
+        }
+        page.addView(subTabBar);
+
+        FrameLayout subHost = new FrameLayout(this);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        shLp.topMargin = dp(8);
+        subHost.setLayoutParams(shLp);
+
+        View subPresets = buildTuningSubPresets();
+        View subFan = buildTuningSubFan();
+        View subThermal = buildTuningSubThermal();
+        View subChips = buildTuningSubChips();
+
+        tuningSubPages.add(subPresets);
+        tuningSubPages.add(subFan);
+        tuningSubPages.add(subThermal);
+        tuningSubPages.add(subChips);
+        for (View v : tuningSubPages) subHost.addView(v);
+
+        page.addView(subHost);
+        selectTuningSubTab(0);
+        return page;
+    }
+
+    private void selectTuningSubTab(int idx) {
+        currentTuningSubTab = idx;
+        for (int i = 0; i < tuningSubPages.size(); i++) {
+            boolean active = (i == idx);
+            tuningSubPages.get(i).setVisibility(active ? View.VISIBLE : View.GONE);
+            styleSubTabChip(tuningSubTabs.get(i), active);
+        }
+    }
+
+    // Sub-page 1-1: Beginner One-Tap Modes + Anti-Throttle + Quick Jump Cards (fits cleanly on 1 screen)
+    private View buildTuningSubPresets() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Card 1: One-Tap Performance Modes + Plain-Language Guide
         LinearLayout presetCard = makeWhiteCard(18);
-        presetCard.setPadding(dp(16), dp(11), dp(16), dp(11));
+        presetCard.setPadding(dp(16), dp(12), dp(16), dp(12));
 
         LinearLayout pHead = new LinearLayout(this);
         pHead.setOrientation(LinearLayout.HORIZONTAL);
@@ -564,15 +635,14 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         presetScroll.addView(pBtnStrip);
         presetCard.addView(presetScroll);
 
-        // Live scenario guide banner for the selected mode
         presetGuideTv = new TextView(this);
         presetGuideTv.setText(UiLabels.presetGuideText(""));
         presetGuideTv.setTextColor(COL_BLUE);
-        presetGuideTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        presetGuideTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         presetGuideTv.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable guideBg = new GradientDrawable();
         guideBg.setColor(COL_BLUE_SOFT);
-        guideBg.setCornerRadius(dp(11));
+        guideBg.setCornerRadius(dp(10));
         guideBg.setStroke(dp(1), COL_BLUE_BORDER);
         presetGuideTv.setBackground(guideBg);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
@@ -580,229 +650,11 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         glp.topMargin = dp(8);
         presetGuideTv.setLayoutParams(glp);
         presetCard.addView(presetGuideTv);
+        box.addView(presetCard);
 
-        root.addView(presetCard);
-
-        // Card 2: Fan Control (6 modes including Custom Curve + Speed Ceiling!)
-        LinearLayout fanCard = makeWhiteCardWithTopMargin(8);
-        fanCard.setPadding(dp(16), dp(11), dp(16), dp(11));
-        LinearLayout fHead = new LinearLayout(this);
-        fHead.setOrientation(LinearLayout.HORIZONTAL);
-        fHead.setGravity(Gravity.CENTER_VERTICAL);
-        fanTitleTv = makeSectionTitle("散热风扇");
-        fHead.addView(fanTitleTv);
-        fanRpmTv = new TextView(this);
-        fanRpmTv.setTextColor(COL_VIOLET);
-        fanRpmTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        fanRpmTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        fanRpmTv.setGravity(Gravity.END);
-        fHead.addView(fanRpmTv);
-        fanCard.addView(fHead);
-
-        HorizontalScrollView fScroll = new HorizontalScrollView(this);
-        fScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout.LayoutParams fslp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fslp.topMargin = dp(8);
-        fScroll.setLayoutParams(fslp);
-
-        LinearLayout fModes = new LinearLayout(this);
-        fModes.setOrientation(LinearLayout.HORIZONTAL);
-        btnFanAuto = makeSoftButton("原厂自动", v -> setFanMode("auto"));
-        btnFanQuiet = spaced(makeSoftButton("安静优先", v -> applyFanCurvePreset(Models.FanConfig.defaultQuietCurve())), 6);
-        btnFanBalanced = spaced(makeSoftButton("均衡散热", v -> applyFanCurvePreset(Models.FanConfig.defaultBalancedCurve())), 6);
-        btnFanPerf = spaced(makeSoftButton("强力降温", v -> applyFanCurvePreset(Models.FanConfig.defaultPerformanceCurve())), 6);
-        btnFanCustom = spaced(makeSoftButton("自定义曲线", v -> openCustomFanMode()), 6);
-        btnFanManual = spaced(makeSoftButton("手动定速", v -> setFanMode("manual")), 6);
-        fModes.addView(btnFanAuto);
-        fModes.addView(btnFanQuiet);
-        fModes.addView(btnFanBalanced);
-        fModes.addView(btnFanPerf);
-        fModes.addView(btnFanCustom);
-        fModes.addView(btnFanManual);
-        fScroll.addView(fModes);
-        fanCard.addView(fScroll);
-
-        // Fan speed ceiling slider (visible for all controlled modes: quiet/balanced/perf/custom/manual)
-        fanCapRow = new LinearLayout(this);
-        fanCapRow.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams fcrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fcrlp.topMargin = dp(4);
-        fanCapRow.setLayoutParams(fcrlp);
-        fanMaxCapSeek = makeBlueSeekBar(80); // 20..100%
-        fanMaxCapSeek.setProgress(80); // 100% (unlimited)
-        fanMaxCapValTv = addSliderRow(fanCapRow, "转速上限", fanMaxCapSeek);
-        fanMaxCapValTv.setText("不限");
-        fanMaxCapSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
-                int cap = 20 + p;
-                currentFanMaxPct = cap;
-                fanMaxCapValTv.setText(cap >= 100 ? "不限" : (cap + "%"));
-                if (fanCurveView != null) fanCurveView.setMaxPct(cap);
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
-            @Override public void onStopTrackingTouch(SeekBar sb) {
-                activeDraggingSeekBar = null;
-                if (!suppressUi) {
-                    currentFanMaxPct = 20 + sb.getProgress();
-                    pushFanToDaemon();
-                }
-            }
-        });
-        fanCapRow.setVisibility(View.GONE);
-        fanCard.addView(fanCapRow);
-
-        // Manual fixed fan speed slider (visible only in manual mode)
-        fanManualRow = new LinearLayout(this);
-        fanManualRow.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams fmrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fmrlp.topMargin = dp(2);
-        fanManualRow.setLayoutParams(fmrlp);
-        fanManualSeek = makeBlueSeekBar(100);
-        fanManualSeek.setProgress(40);
-        fanManualValTv = addSliderRow(fanManualRow, "固定转速", fanManualSeek);
-        fanManualValTv.setText("40%");
-        fanManualSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { fanManualValTv.setText(p + "%"); }
-            @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
-            @Override public void onStopTrackingTouch(SeekBar sb) {
-                activeDraggingSeekBar = null;
-                if (!suppressUi) {
-                    currentFanMode = "manual";
-                    fanCustomOpen = false;
-                    updateFanModeHighlight();
-                    pushFanToDaemon();
-                }
-            }
-        });
-        fanManualRow.setVisibility(View.GONE);
-        fanCard.addView(fanManualRow);
-
-        // Inline Custom Fan Curve Editor (visible when "自定义曲线" is active)
-        fanCustomBox = new LinearLayout(this);
-        fanCustomBox.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams fcblp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fcblp.topMargin = dp(8);
-        fanCustomBox.setLayoutParams(fcblp);
-
-        LinearLayout customHead = new LinearLayout(this);
-        customHead.setOrientation(LinearLayout.HORIZONTAL);
-        customHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView customHint = new TextView(this);
-        customHint.setText("拖动曲线圆点或微调下方温度/转速点（自动受「转速上限」限制）");
-        customHint.setTextColor(COL_MUTED);
-        customHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        customHint.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        customHead.addView(customHint);
-        customHead.addView(spaced(makeSoftButton("套用静音", v -> seedCustomCurve(Models.FanConfig.defaultQuietCurve())), 6));
-        customHead.addView(spaced(makeSoftButton("套用均衡", v -> seedCustomCurve(Models.FanConfig.defaultBalancedCurve())), 6));
-        fanCustomBox.addView(customHead);
-
-        fanCurveView = new FanCurveView(this);
-        LinearLayout.LayoutParams cvlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(132));
-        cvlp.topMargin = dp(6);
-        cvlp.bottomMargin = dp(4);
-        fanCurveView.setLayoutParams(cvlp);
-        fanCurveView.setListener((curve, finalCommit) -> {
-            currentFanCurve = curve;
-            savedCustomFanCurve = copyCurve(curve);
-            syncCustomPointRowsFromCurve();
-            if (finalCommit && !suppressUi) {
-                currentFanMode = "curve";
-                fanCustomOpen = true;
-                updateFanModeHighlight();
-                pushFanToDaemon();
-            }
-        });
-        fanCustomBox.addView(fanCurveView);
-
-        fanPointViews.clear();
-        for (int idx = 0; idx < 5; idx++) {
-            final int ptIdx = idx;
-            LinearLayout pr = new LinearLayout(this);
-            pr.setOrientation(LinearLayout.HORIZONTAL);
-            pr.setGravity(Gravity.CENTER_VERTICAL);
-            pr.setPadding(0, dp(2), 0, dp(2));
-
-            TextView ptLbl = new TextView(this);
-            ptLbl.setText("点" + (idx + 1));
-            ptLbl.setTextColor(COL_MUTED);
-            ptLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            ptLbl.setLayoutParams(new LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT));
-            pr.addView(ptLbl);
-
-            TextView btnMinus = makeMiniStepButton("-", v -> stepCustomCurveTemp(ptIdx, -2));
-            pr.addView(btnMinus);
-
-            TextView tempTv = new TextView(this);
-            tempTv.setText("50°C");
-            tempTv.setTextColor(COL_TEXT);
-            tempTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            tempTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            tempTv.setGravity(Gravity.CENTER);
-            tempTv.setLayoutParams(new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
-            pr.addView(tempTv);
-
-            TextView btnPlus = makeMiniStepButton("+", v -> stepCustomCurveTemp(ptIdx, +2));
-            pr.addView(btnPlus);
-
-            SeekBar pctSeek = makeBlueSeekBar(100);
-            LinearLayout.LayoutParams ptSeekLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            ptSeekLp.leftMargin = dp(8);
-            ptSeekLp.rightMargin = dp(6);
-            pctSeek.setLayoutParams(ptSeekLp);
-            pr.addView(pctSeek);
-
-            TextView pctTv = new TextView(this);
-            pctTv.setText("30%");
-            pctTv.setTextColor(COL_TEXT);
-            pctTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            pctTv.setGravity(Gravity.END);
-            pctTv.setLayoutParams(new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT));
-            pr.addView(pctTv);
-
-            FanPointViews fpv = new FanPointViews();
-            fpv.tempTv = tempTv;
-            fpv.pctSeek = pctSeek;
-            fpv.pctTv = pctTv;
-            fanPointViews.add(fpv);
-
-            pctSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
-                    pctTv.setText(p + "%");
-                    if (u && ptIdx < currentFanCurve.size()) {
-                        currentFanCurve.get(ptIdx).pct = p;
-                        savedCustomFanCurve = copyCurve(currentFanCurve);
-                        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
-                    }
-                }
-                @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
-                @Override public void onStopTrackingTouch(SeekBar sb) {
-                    activeDraggingSeekBar = null;
-                    if (!suppressUi && ptIdx < currentFanCurve.size()) {
-                        currentFanCurve.get(ptIdx).pct = sb.getProgress();
-                        savedCustomFanCurve = copyCurve(currentFanCurve);
-                        currentFanMode = "curve";
-                        fanCustomOpen = true;
-                        updateFanModeHighlight();
-                        pushFanToDaemon();
-                    }
-                }
-            });
-            fanCustomBox.addView(pr);
-        }
-        fanCustomBox.setVisibility(View.GONE);
-        fanCard.addView(fanCustomBox);
-        root.addView(fanCard);
-
-        // Card 3: Simple Anti-Throttle Thermal Protection (1 toggle, plain explanation)
+        // Card 2: Anti-Throttle Thermal Protection (1 toggle, plain explanation)
         LinearLayout thermalSimpleCard = makeWhiteCardWithTopMargin(8);
-        thermalSimpleCard.setPadding(dp(16), dp(10), dp(16), dp(10));
+        thermalSimpleCard.setPadding(dp(16), dp(11), dp(16), dp(11));
         LinearLayout thHead = new LinearLayout(this);
         thHead.setOrientation(LinearLayout.HORIZONTAL);
         thHead.setGravity(Gravity.CENTER_VERTICAL);
@@ -837,46 +689,361 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         thNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         thNote.setPadding(0, dp(4), 0, 0);
         thermalSimpleCard.addView(thNote);
-        root.addView(thermalSimpleCard);
+        box.addView(thermalSimpleCard);
 
-        // Card 4: Collapsible Geek / Advanced Tuning Drawer (collapsed by default!)
-        LinearLayout advHeaderCard = makeWhiteCardWithTopMargin(8);
-        advHeaderCard.setPadding(dp(16), dp(10), dp(16), dp(10));
-        advHeaderCard.setFocusable(true);
-        advHeaderCard.setClickable(true);
-        LinearLayout advHeadRow = new LinearLayout(this);
-        advHeadRow.setOrientation(LinearLayout.HORIZONTAL);
-        advHeadRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Card 3: Quick Status & Level-2 Navigation Shortcuts
+        LinearLayout quickCard = makeWhiteCardWithTopMargin(8);
+        quickCard.setPadding(dp(16), dp(11), dp(16), dp(11));
+        LinearLayout qRow = new LinearLayout(this);
+        qRow.setOrientation(LinearLayout.HORIZONTAL);
+        qRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView advTitle = makeSectionTitle("⚙ 高级微调（极客选项，普通玩家无需修改）");
-        advHeadRow.addView(advTitle);
+        LinearLayout qLeft = new LinearLayout(this);
+        qLeft.setOrientation(LinearLayout.VERTICAL);
+        qLeft.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        qLeft.addView(makeSectionTitle("风扇与进阶设置"));
+        fanQuickSummaryTv = new TextView(this);
+        fanQuickSummaryTv.setText("散热风扇：原厂自动 · 点击右侧可自定义曲线、转速上限或芯片锁频");
+        fanQuickSummaryTv.setTextColor(COL_MUTED);
+        fanQuickSummaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        fanQuickSummaryTv.setPadding(0, dp(3), 0, 0);
+        qLeft.addView(fanQuickSummaryTv);
+        qRow.addView(qLeft);
 
-        View advSp = new View(this);
-        advSp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
-        advHeadRow.addView(advSp);
+        qRow.addView(spaced(makeSoftButton("风扇曲线 ›", v -> selectTuningSubTab(1)), 8));
+        qRow.addView(spaced(makeSoftButton("温控调度 ›", v -> selectTuningSubTab(2)), 6));
+        qRow.addView(spaced(makeSoftButton("芯片微调 ›", v -> selectTuningSubTab(3)), 6));
+        quickCard.addView(qRow);
+        box.addView(quickCard);
 
-        advancedToggleText = new TextView(this);
-        advancedToggleText.setText("展开 ▾");
-        advancedToggleText.setTextColor(COL_BLUE);
-        advancedToggleText.setTypeface(Typeface.DEFAULT_BOLD);
-        advancedToggleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        advHeadRow.addView(advancedToggleText);
-        advHeaderCard.addView(advHeadRow);
+        return box;
+    }
 
-        advHeaderCard.setOnClickListener(v -> {
-            advancedExpanded = !advancedExpanded;
-            advancedContainer.setVisibility(advancedExpanded ? View.VISIBLE : View.GONE);
-            advancedToggleText.setText(advancedExpanded ? "收起 ▴" : "展开 ▾");
+    // Sub-page 1-2: Dedicated Fan Control + Side-by-Side Custom Curve Editor (zero scroll!)
+    private View buildTuningSubFan() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Top Control Strip Card (Mode Pills + Speed Ceiling)
+        LinearLayout fanTopCard = makeWhiteCard(18);
+        fanTopCard.setPadding(dp(16), dp(10), dp(16), dp(10));
+
+        LinearLayout fHead = new LinearLayout(this);
+        fHead.setOrientation(LinearLayout.HORIZONTAL);
+        fHead.setGravity(Gravity.CENTER_VERTICAL);
+        fanTitleTv = makeSectionTitle("散热风扇");
+        fHead.addView(fanTitleTv);
+        fanRpmTv = new TextView(this);
+        fanRpmTv.setTextColor(COL_VIOLET);
+        fanRpmTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        fanRpmTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        fanRpmTv.setGravity(Gravity.END);
+        fHead.addView(fanRpmTv);
+        fanTopCard.addView(fHead);
+
+        HorizontalScrollView fScroll = new HorizontalScrollView(this);
+        fScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams fslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fslp.topMargin = dp(7);
+        fScroll.setLayoutParams(fslp);
+
+        LinearLayout fModes = new LinearLayout(this);
+        fModes.setOrientation(LinearLayout.HORIZONTAL);
+        btnFanAuto = makeSoftButton("原厂自动", v -> setFanMode("auto"));
+        btnFanQuiet = spaced(makeSoftButton("安静优先", v -> applyFanCurvePreset(Models.FanConfig.defaultQuietCurve())), 6);
+        btnFanBalanced = spaced(makeSoftButton("均衡散热", v -> applyFanCurvePreset(Models.FanConfig.defaultBalancedCurve())), 6);
+        btnFanPerf = spaced(makeSoftButton("强力降温", v -> applyFanCurvePreset(Models.FanConfig.defaultPerformanceCurve())), 6);
+        btnFanCustom = spaced(makeSoftButton("自定义曲线", v -> openCustomFanMode()), 6);
+        btnFanManual = spaced(makeSoftButton("手动定速", v -> setFanMode("manual")), 6);
+        fModes.addView(btnFanAuto);
+        fModes.addView(btnFanQuiet);
+        fModes.addView(btnFanBalanced);
+        fModes.addView(btnFanPerf);
+        fModes.addView(btnFanCustom);
+        fModes.addView(btnFanManual);
+        fScroll.addView(fModes);
+        fanTopCard.addView(fScroll);
+
+        fanCapRow = new LinearLayout(this);
+        fanCapRow.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams fcrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fcrlp.topMargin = dp(2);
+        fanCapRow.setLayoutParams(fcrlp);
+        fanMaxCapSeek = makeBlueSeekBar(80); // 20..100%
+        fanMaxCapSeek.setProgress(80); // 100%
+        fanMaxCapValTv = addSliderRow(fanCapRow, "转速上限", fanMaxCapSeek);
+        fanMaxCapValTv.setText("不限");
+        fanMaxCapSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
+                int cap = 20 + p;
+                currentFanMaxPct = cap;
+                fanMaxCapValTv.setText(cap >= 100 ? "不限" : (cap + "%"));
+                if (fanCurveView != null) fanCurveView.setMaxPct(cap);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                activeDraggingSeekBar = null;
+                if (!suppressUi) {
+                    currentFanMaxPct = 20 + sb.getProgress();
+                    pushFanToDaemon();
+                }
+            }
         });
-        root.addView(advHeaderCard);
+        fanCapRow.setVisibility(View.GONE);
+        fanTopCard.addView(fanCapRow);
+        box.addView(fanTopCard);
 
-        // Collapsible Advanced Content Container
-        advancedContainer = new LinearLayout(this);
-        advancedContainer.setOrientation(LinearLayout.VERTICAL);
-        advancedContainer.setVisibility(View.GONE);
+        // Bottom Dynamic Detail Card (fills remaining screen height — ZERO scroll!)
+        FrameLayout fanBodyCard = new FrameLayout(this);
+        GradientDrawable fbd = new GradientDrawable();
+        fbd.setColor(COL_SURFACE);
+        fbd.setCornerRadius(dp(18));
+        fbd.setStroke(dp(1), COL_BORDER);
+        fanBodyCard.setBackground(fbd);
+        fanBodyCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams fblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        fblp.topMargin = dp(8);
+        fanBodyCard.setLayoutParams(fblp);
 
-        // Advanced A: Anti-Override Guard & Core Allocation Strategy (WALT)
-        LinearLayout advSchedCard = makeWhiteCardWithTopMargin(10);
+        // Pane A: Stock Auto explanation
+        fanAutoPane = new LinearLayout(this);
+        fanAutoPane.setOrientation(LinearLayout.VERTICAL);
+        fanAutoPane.setGravity(Gravity.CENTER);
+        fanAutoPane.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView autoTitle = makeSectionTitle("当前由掌机出厂温控自动管理风扇");
+        autoTitle.setGravity(Gravity.CENTER);
+        fanAutoPane.addView(autoTitle);
+        TextView autoDesc = new TextView(this);
+        autoDesc.setText("点击上方「安静优先 / 均衡散热 / 强力降温 / 自定义曲线 / 手动定速」，即可接管风扇曲线并自由设定转速上限。");
+        autoDesc.setTextColor(COL_MUTED);
+        autoDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        autoDesc.setGravity(Gravity.CENTER);
+        autoDesc.setPadding(dp(20), dp(8), dp(20), 0);
+        fanAutoPane.addView(autoDesc);
+        fanBodyCard.addView(fanAutoPane);
+
+        // Pane B: Manual Fixed Speed + Quick Presets
+        fanManualPane = new LinearLayout(this);
+        fanManualPane.setOrientation(LinearLayout.VERTICAL);
+        fanManualPane.setGravity(Gravity.CENTER_VERTICAL);
+        fanManualPane.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        fanManualPane.addView(makeSectionTitle("手动固定转速"));
+        fanManualSeek = makeBlueSeekBar(100);
+        fanManualSeek.setProgress(40);
+        fanManualValTv = addSliderRow(fanManualPane, "固定转速", fanManualSeek);
+        fanManualValTv.setText("40%");
+        fanManualSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) { fanManualValTv.setText(p + "%"); }
+            @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                activeDraggingSeekBar = null;
+                if (!suppressUi) {
+                    currentFanMode = "manual";
+                    fanCustomOpen = false;
+                    updateFanModeHighlight();
+                    pushFanToDaemon();
+                }
+            }
+        });
+        LinearLayout quickSpeedRow = new LinearLayout(this);
+        quickSpeedRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qslp.topMargin = dp(10);
+        quickSpeedRow.setLayoutParams(qslp);
+        int[] quickSpeedPcts = new int[] { 0, 25, 40, 55, 75, 100 };
+        String[] quickSpeedLabels = new String[] { "停转 0%", "静音 25%", "柔和 40%", "均衡 55%", "强风 75%", "满速 100%" };
+        for (int i = 0; i < quickSpeedPcts.length; i++) {
+            final int pct = quickSpeedPcts[i];
+            TextView qBtn = makeSoftButton(quickSpeedLabels[i], v -> {
+                fanManualSeek.setProgress(pct);
+                fanManualValTv.setText(pct + "%");
+                currentFanMode = "manual";
+                fanCustomOpen = false;
+                updateFanModeHighlight();
+                pushFanToDaemon();
+            });
+            quickSpeedRow.addView(i == 0 ? qBtn : spaced(qBtn, 6));
+        }
+        fanManualPane.addView(quickSpeedRow);
+        TextView manualNote = new TextView(this);
+        manualNote.setText("提示：如果上方设置了「转速上限」，实际输出转速会自动不超过该上限。");
+        manualNote.setTextColor(COL_MUTED);
+        manualNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        manualNote.setPadding(0, dp(10), 0, 0);
+        fanManualPane.addView(manualNote);
+        fanManualPane.setVisibility(View.GONE);
+        fanBodyCard.addView(fanManualPane);
+
+        // Pane C: Side-by-Side Curve Graph (Left) + Preset Summary OR 5-Point Sliders (Right)
+        fanCurvePane = new LinearLayout(this);
+        fanCurvePane.setOrientation(LinearLayout.HORIZONTAL);
+        fanCurvePane.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Left: Curve Chart + Compact Header
+        LinearLayout leftCurveCol = new LinearLayout(this);
+        leftCurveCol.setOrientation(LinearLayout.VERTICAL);
+        leftCurveCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
+
+        fanCustomToolbar = new LinearLayout(this);
+        fanCustomToolbar.setOrientation(LinearLayout.HORIZONTAL);
+        fanCustomToolbar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView chartTitle = new TextView(this);
+        chartTitle.setText("温控曲线（可直接拖动圆点）");
+        chartTitle.setTextColor(COL_MUTED);
+        chartTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        chartTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        fanCustomToolbar.addView(chartTitle);
+        fanCustomToolbar.addView(makeSmallPillBtn("套用静音", COL_CHIP_BG, COL_TEXT, COL_BORDER,
+                v -> seedCustomCurve(Models.FanConfig.defaultQuietCurve())));
+        fanCustomToolbar.addView(spaced(makeSmallPillBtn("套用均衡", COL_CHIP_BG, COL_TEXT, COL_BORDER,
+                v -> seedCustomCurve(Models.FanConfig.defaultBalancedCurve())), 5));
+        leftCurveCol.addView(fanCustomToolbar);
+
+        fanCurveView = new FanCurveView(this);
+        LinearLayout.LayoutParams cvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cvlp.topMargin = dp(6);
+        fanCurveView.setLayoutParams(cvlp);
+        fanCurveView.setListener((curve, finalCommit) -> {
+            currentFanCurve = curve;
+            savedCustomFanCurve = copyCurve(curve);
+            syncCustomPointRowsFromCurve();
+            if (!fanCustomOpen) {
+                fanCustomOpen = true;
+                updateFanModeHighlight();
+            }
+            if (finalCommit && !suppressUi) {
+                currentFanMode = "curve";
+                fanCustomOpen = true;
+                updateFanModeHighlight();
+                pushFanToDaemon();
+            }
+        });
+        leftCurveCol.addView(fanCurveView);
+        fanCurvePane.addView(leftCurveCol);
+
+        // Right Side Option 1: Preset Description + "Edit Custom" Button (for Quiet/Balanced/Perf presets)
+        fanPresetInfoCol = new LinearLayout(this);
+        fanPresetInfoCol.setOrientation(LinearLayout.VERTICAL);
+        fanPresetInfoCol.setGravity(Gravity.CENTER_VERTICAL);
+        fanPresetInfoCol.setPadding(dp(14), dp(4), dp(4), dp(4));
+        fanPresetInfoCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f));
+        fanPresetDescTv = new TextView(this);
+        fanPresetDescTv.setText("当前使用预设温控曲线。");
+        fanPresetDescTv.setTextColor(COL_TEXT);
+        fanPresetDescTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        fanPresetInfoCol.addView(fanPresetDescTv);
+        TextView btnToCustom = makeSoftButton("基于此曲线自定义 ›", v -> openCustomFanMode());
+        LinearLayout.LayoutParams tclp = (LinearLayout.LayoutParams) btnToCustom.getLayoutParams();
+        tclp.topMargin = dp(12);
+        fanPresetInfoCol.addView(btnToCustom);
+        fanCurvePane.addView(fanPresetInfoCol);
+
+        // Right Side Option 2: 5 Compact Point Rows (shown side-by-side in Custom Curve mode — ZERO scroll!)
+        fanPointsCol = new LinearLayout(this);
+        fanPointsCol.setOrientation(LinearLayout.VERTICAL);
+        fanPointsCol.setGravity(Gravity.CENTER_VERTICAL);
+        fanPointsCol.setPadding(dp(12), 0, 0, 0);
+        fanPointsCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.95f));
+
+        fanPointViews.clear();
+        for (int idx = 0; idx < 5; idx++) {
+            final int ptIdx = idx;
+            LinearLayout pr = new LinearLayout(this);
+            pr.setOrientation(LinearLayout.HORIZONTAL);
+            pr.setGravity(Gravity.CENTER_VERTICAL);
+            pr.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+            TextView btnMinus = makeMiniStepButton("-", v -> stepCustomCurveTemp(ptIdx, -2));
+            pr.addView(btnMinus);
+
+            TextView tempTv = new TextView(this);
+            tempTv.setText("50°");
+            tempTv.setTextColor(COL_TEXT);
+            tempTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            tempTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tempTv.setGravity(Gravity.CENTER);
+            tempTv.setLayoutParams(new LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT));
+            pr.addView(tempTv);
+
+            TextView btnPlus = makeMiniStepButton("+", v -> stepCustomCurveTemp(ptIdx, +2));
+            pr.addView(btnPlus);
+
+            SeekBar pctSeek = makeBlueSeekBar(100);
+            LinearLayout.LayoutParams ptSeekLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ptSeekLp.leftMargin = dp(4);
+            ptSeekLp.rightMargin = dp(2);
+            pctSeek.setLayoutParams(ptSeekLp);
+            pr.addView(pctSeek);
+
+            TextView pctTv = new TextView(this);
+            pctTv.setText("30%");
+            pctTv.setTextColor(COL_TEXT);
+            pctTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            pctTv.setGravity(Gravity.END);
+            pctTv.setLayoutParams(new LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT));
+            pr.addView(pctTv);
+
+            FanPointViews fpv = new FanPointViews();
+            fpv.tempTv = tempTv;
+            fpv.pctSeek = pctSeek;
+            fpv.pctTv = pctTv;
+            fanPointViews.add(fpv);
+
+            pctSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
+                    pctTv.setText(p + "%");
+                    if (u && ptIdx < currentFanCurve.size()) {
+                        currentFanCurve.get(ptIdx).pct = p;
+                        savedCustomFanCurve = copyCurve(currentFanCurve);
+                        if (fanCurveView != null) fanCurveView.setCurve(currentFanCurve);
+                    }
+                }
+                @Override public void onStartTrackingTouch(SeekBar sb) { activeDraggingSeekBar = sb; }
+                @Override public void onStopTrackingTouch(SeekBar sb) {
+                    activeDraggingSeekBar = null;
+                    if (!suppressUi && ptIdx < currentFanCurve.size()) {
+                        currentFanCurve.get(ptIdx).pct = sb.getProgress();
+                        savedCustomFanCurve = copyCurve(currentFanCurve);
+                        currentFanMode = "curve";
+                        fanCustomOpen = true;
+                        updateFanModeHighlight();
+                        pushFanToDaemon();
+                    }
+                }
+            });
+            fanPointsCol.addView(pr);
+        }
+        fanPointsCol.setVisibility(View.GONE);
+        fanCurvePane.addView(fanPointsCol);
+        fanCurvePane.setVisibility(View.GONE);
+        fanBodyCard.addView(fanCurvePane);
+
+        box.addView(fanBodyCard);
+        return box;
+    }
+
+    // Sub-page 1-3: Thermal Cruise & Anti-Override / WALT Scheduler (fits cleanly on 1 screen!)
+    private View buildTuningSubThermal() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Card A: Anti-Override Guard & Core Allocation Strategy (WALT)
+        LinearLayout advSchedCard = makeWhiteCard(18);
+        advSchedCard.setPadding(dp(16), dp(11), dp(16), dp(11));
         LinearLayout gRow = new LinearLayout(this);
         gRow.setOrientation(LinearLayout.HORIZONTAL);
         gRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -911,7 +1078,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         schedRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        srlp.topMargin = dp(10);
+        srlp.topMargin = dp(8);
         schedRow.setLayoutParams(srlp);
         TextView schedLbl = new TextView(this);
         schedLbl.setText("核心分配：");
@@ -926,35 +1093,27 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         schedRow.addView(spaced(btnSchedPrimeAggr, 6));
         updateSchedProfileHighlight();
         advSchedCard.addView(schedRow);
+        box.addView(advSchedCard);
 
-        TextView schedHint = new TextView(this);
-        schedHint.setText("说明：控制游戏线程多积极地分配到超大核（对应底层 WALT 调度参数），一般跟随机型预设即可。");
-        schedHint.setTextColor(COL_MUTED);
-        schedHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        schedHint.setPadding(0, dp(6), 0, 0);
-        advSchedCard.addView(schedHint);
-        advancedContainer.addView(advSchedCard);
-
-        // Advanced B: Thermal Cruise & Safety Sliders
-        LinearLayout advThermalCard = makeWhiteCardWithTopMargin(10);
-        advThermalCard.addView(makeSectionTitle("控温与安全兜底微调"));
-
-        LinearLayout cruiseRow = new LinearLayout(this);
-        cruiseRow.setOrientation(LinearLayout.HORIZONTAL);
-        cruiseRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        crlp.topMargin = dp(6);
-        cruiseRow.setLayoutParams(crlp);
+        // Card B: Thermal Cruise & Safety Sliders (fills remaining height cleanly)
+        LinearLayout advThermalCard = makeWhiteCardWithTopMargin(8);
+        advThermalCard.setPadding(dp(16), dp(11), dp(16), dp(11));
+        LinearLayout tcHead = new LinearLayout(this);
+        tcHead.setOrientation(LinearLayout.HORIZONTAL);
+        tcHead.setGravity(Gravity.CENTER_VERTICAL);
+        tcHead.addView(makeSectionTitle("控温与安全兜底微调"));
+        View tcSp = new View(this);
+        tcSp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+        tcHead.addView(tcSp);
         swThermalCruise = makeBlueSwitch("温和恒温控耗 ");
         swThermalCruise.setChecked(true);
         swThermalCruise.setOnCheckedChangeListener((b, chk) -> { if (!suppressUi) pushThermalControl(); });
-        cruiseRow.addView(swThermalCruise);
+        tcHead.addView(swThermalCruise);
         swThermalAutoRecover = makeBlueSwitch("降温后自动恢复 ");
         swThermalAutoRecover.setChecked(true);
         swThermalAutoRecover.setOnCheckedChangeListener((b, chk) -> { if (!suppressUi) pushThermalControl(); });
-        cruiseRow.addView(spaced(swThermalAutoRecover, 14));
-        advThermalCard.addView(cruiseRow);
+        tcHead.addView(spaced(swThermalAutoRecover, 12));
+        advThermalCard.addView(tcHead);
 
         thermalCruiseSocSeek = makeBlueSeekBar(24); // 70..94 C
         thermalCruiseSocSeek.setProgress(18); // 88 C
@@ -1007,15 +1166,35 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 if (!suppressUi) pushThermalControl();
             }
         });
-        advancedContainer.addView(advThermalCard);
+        box.addView(advThermalCard);
+        return box;
+    }
 
-        // Advanced C: Dynamic CPU Clusters
-        cpuClustersBox = new LinearLayout(this);
-        cpuClustersBox.setOrientation(LinearLayout.VERTICAL);
-        advancedContainer.addView(cpuClustersBox);
+    // Sub-page 1-4: Level-3 Per-Chip Selector (CPU Cluster 0 / Cluster 1 / ... / GPU — zero scroll!)
+    private View buildTuningSubChips() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Advanced D: GPU Manual Tuning Card
-        LinearLayout gpuCard = makeWhiteCardWithTopMargin(10);
+        // Level-3 selector strip
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipSubTabStrip = new LinearLayout(this);
+        chipSubTabStrip.setOrientation(LinearLayout.HORIZONTAL);
+        chipSubTabStrip.setGravity(Gravity.CENTER_VERTICAL);
+        chipScroll.addView(chipSubTabStrip);
+        box.addView(chipScroll);
+
+        chipSubContentBox = new FrameLayout(this);
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cblp.topMargin = dp(8);
+        chipSubContentBox.setLayoutParams(cblp);
+
+        // Build reusable GPU Manual Tuning Card
+        gpuCardView = makeWhiteCard(18);
+        gpuCardView.setPadding(dp(18), dp(14), dp(18), dp(14));
         LinearLayout gHead = new LinearLayout(this);
         gHead.setOrientation(LinearLayout.HORIZONTAL);
         gHead.setGravity(Gravity.CENTER_VERTICAL);
@@ -1030,12 +1209,19 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         swGpuLock = makeBlueSwitch("强制锁定 ");
         swGpuLock.setOnCheckedChangeListener((b, chk) -> { if (!suppressUi) pushGpu(); });
         gHead.addView(spaced(swGpuLock, 12));
-        gpuCard.addView(gHead);
+        gpuCardView.addView(gHead);
 
         gpuMaxSeek = makeBlueSeekBar(13);
-        gpuMaxValTv = addSliderRow(gpuCard, "最高频率", gpuMaxSeek);
+        gpuMaxValTv = addSliderRow(gpuCardView, "最高频率", gpuMaxSeek);
         gpuMinSeek = makeBlueSeekBar(13);
-        gpuMinValTv = addSliderRow(gpuCard, "最低频率", gpuMinSeek);
+        gpuMinValTv = addSliderRow(gpuCardView, "最低频率", gpuMinSeek);
+
+        TextView gpuHint = new TextView(this);
+        gpuHint.setText("提示：拖动频率滑块会自动切换为自定义模式；勾选「强制锁定」可防止系统游戏助手悄悄改回默认频点。");
+        gpuHint.setTextColor(COL_MUTED);
+        gpuHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        gpuHint.setPadding(0, dp(10), 0, 0);
+        gpuCardView.addView(gpuHint);
 
         SeekBar.OnSeekBarChangeListener gpuSeekListener = new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
@@ -1053,19 +1239,38 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         };
         gpuMaxSeek.setOnSeekBarChangeListener(gpuSeekListener);
         gpuMinSeek.setOnSeekBarChangeListener(gpuSeekListener);
-        advancedContainer.addView(gpuCard);
 
-        root.addView(advancedContainer);
-        sv.addView(root);
-        return sv;
+        // Initial placeholder before caps arrives
+        chipSubTabs.clear();
+        chipSubViews.clear();
+        TextView gpuOnlyTab = makeSoftButton("显卡 GPU", v -> selectChipSubTab(0));
+        chipSubTabs.add(gpuOnlyTab);
+        chipSubTabStrip.addView(gpuOnlyTab);
+        chipSubViews.add(gpuCardView);
+        chipSubContentBox.addView(gpuCardView);
+        selectChipSubTab(0);
+
+        box.addView(chipSubContentBox);
+        return box;
     }
 
-    // ==================== PAGE 2: SMART FPS (AUTO-TDP) ====================
+    private void selectChipSubTab(int idx) {
+        if (chipSubViews.isEmpty()) return;
+        currentChipSubTab = Models.clamp(idx, 0, chipSubViews.size() - 1);
+        for (int i = 0; i < chipSubViews.size(); i++) {
+            boolean active = (i == currentChipSubTab);
+            chipSubViews.get(i).setVisibility(active ? View.VISIBLE : View.GONE);
+            if (i < chipSubTabs.size()) styleToggleChip(chipSubTabs.get(i), active);
+        }
+    }
+
+    // ==================== PAGE 2: SMART FPS (AUTO-TDP, ZERO SCROLL) ====================
 
     private View buildAutoTdpPage() {
-        ScrollView sv = new ScrollView(this);
         LinearLayout card = makeWhiteCard(18);
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        card.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
@@ -1085,14 +1290,14 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         autoTdpStatusTv.setText("当前状态：已关闭");
         autoTdpStatusTv.setTextColor(COL_BLUE);
         autoTdpStatusTv.setTypeface(Typeface.DEFAULT_BOLD);
-        autoTdpStatusTv.setPadding(0, dp(6), 0, dp(6));
+        autoTdpStatusTv.setPadding(0, dp(4), 0, dp(4));
         card.addView(autoTdpStatusTv);
 
         TextView intro = new TextView(this);
         intro.setText("选好想稳住的目标帧率即可：检测到掉帧会自动提速，画面轻松时自动降频省电；开启后会临时接管「性能模式」的固定频率上限。");
         intro.setTextColor(COL_MUTED);
-        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        intro.setPadding(dp(12), dp(8), dp(12), dp(8));
+        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.3f);
+        intro.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable ibg = new GradientDrawable();
         ibg.setColor(COL_SUBCARD);
         ibg.setCornerRadius(dp(10));
@@ -1166,31 +1371,55 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         TextView note = new TextView(this);
         note.setText("小贴士：静止界面/菜单不会盲目提频耗电；如果不确定功耗上限设多少，保持「不限」即可。");
         note.setTextColor(COL_MUTED);
-        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        note.setPadding(0, dp(10), 0, 0);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        note.setPadding(0, dp(6), 0, 0);
         card.addView(note);
 
         refreshTdpChips();
-        sv.addView(card);
-        return sv;
+        return card;
     }
 
-    // ==================== PAGE 3: PER-GAME PROFILES & SESSIONS ====================
+    // ==================== PAGE 3: MULTI-LEVEL PROFILES & SESSIONS (PAGED, ZERO SCROLL) ====================
 
     private View buildProfilesSessionsPage() {
-        ScrollView sv = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Level-2 Sub-Tab Bar
+        LinearLayout subBar = makeSubTabBar();
+        profSubTabs.clear();
+        profSubPages.clear();
+        TextView tProf = makeSubTabChip("分游戏方案", v -> selectProfilesSubTab(0));
+        TextView tSess = makeSubTabChip("本机测帧记录", v -> {
+            selectProfilesSubTab(1);
+            loadSessionsList();
+        });
+        profSubTabs.add(tProf);
+        profSubTabs.add(tSess);
+        subBar.addView(tProf);
+        subBar.addView(spaced(tSess, 8));
+        page.addView(subBar);
+
+        FrameLayout subHost = new FrameLayout(this);
+        LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        shlp.topMargin = dp(8);
+        subHost.setLayoutParams(shlp);
+
+        // Sub-page 3-1: Per-Game Profiles (Paged, 4 per page)
         LinearLayout addCard = makeWhiteCard(18);
-        addCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        addCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        addCard.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         addCard.addView(makeSectionTitle("分游戏自动切换方案"));
 
         TextView profHint = new TextView(this);
-        profHint.setText("先在「性能模式」或「智能稳帧」调好满意的参数，再点下方「选择游戏」保存；以后打开该游戏会自动生效，退出自动恢复。");
+        profHint.setText("先在「性能模式」或「智能稳帧」调好参数，再点下方「选择游戏」保存；以后打开该游戏自动生效，退出自动恢复。");
         profHint.setTextColor(COL_MUTED);
-        profHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        profHint.setPadding(0, dp(4), 0, dp(8));
+        profHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        profHint.setPadding(0, dp(3), 0, dp(8));
         addCard.addView(profHint);
 
         LinearLayout row = new LinearLayout(this);
@@ -1198,9 +1427,9 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         row.setGravity(Gravity.CENTER_VERTICAL);
 
         profileLabelEdit = makeLightInput("游戏名称（可点右侧选择）");
-        profileLabelEdit.setLayoutParams(new LinearLayout.LayoutParams(0, dp(38), 1.0f));
+        profileLabelEdit.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1.0f));
         profilePkgEdit = makeLightInput("应用包名（自动填入）");
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(36), 1.15f);
         plp.leftMargin = dp(6);
         profilePkgEdit.setLayoutParams(plp);
 
@@ -1230,10 +1459,40 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
         profilesListBox = new LinearLayout(this);
         profilesListBox.setOrientation(LinearLayout.VERTICAL);
+        profilesListBox.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         addCard.addView(profilesListBox);
-        root.addView(addCard);
 
-        LinearLayout sesCard = makeWhiteCardWithTopMargin(10);
+        profilesPagerRow = new LinearLayout(this);
+        profilesPagerRow.setOrientation(LinearLayout.HORIZONTAL);
+        profilesPagerRow.setGravity(Gravity.CENTER);
+        profilesPagerRow.setPadding(0, dp(6), 0, 0);
+        profilesPagerRow.addView(makeSoftButton("‹ 上一页", v -> {
+            if (profilesPageIdx > 0) {
+                profilesPageIdx--;
+                renderProfilesPage();
+            }
+        }));
+        profilesPageInfoTv = new TextView(this);
+        profilesPageInfoTv.setTextColor(COL_MUTED);
+        profilesPageInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        profilesPageInfoTv.setPadding(dp(14), 0, dp(14), 0);
+        profilesPagerRow.addView(profilesPageInfoTv);
+        profilesPagerRow.addView(makeSoftButton("下一页 ›", v -> {
+            int pagesCnt = Math.max(1, (cachedProfiles.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
+            if (profilesPageIdx + 1 < pagesCnt) {
+                profilesPageIdx++;
+                renderProfilesPage();
+            }
+        }));
+        profilesPagerRow.setVisibility(View.GONE);
+        addCard.addView(profilesPagerRow);
+
+        // Sub-page 3-2: Local Benchmark Sessions (Paged, 5 per page)
+        LinearLayout sesCard = makeWhiteCard(18);
+        sesCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        sesCard.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout sh = new LinearLayout(this);
         sh.setOrientation(LinearLayout.HORIZONTAL);
         sh.setGravity(Gravity.CENTER_VERTICAL);
@@ -1246,11 +1505,50 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
         sessionsListBox = new LinearLayout(this);
         sessionsListBox.setOrientation(LinearLayout.VERTICAL);
+        sessionsListBox.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         sesCard.addView(sessionsListBox);
-        root.addView(sesCard);
 
-        sv.addView(root);
-        return sv;
+        sessionsPagerRow = new LinearLayout(this);
+        sessionsPagerRow.setOrientation(LinearLayout.HORIZONTAL);
+        sessionsPagerRow.setGravity(Gravity.CENTER);
+        sessionsPagerRow.setPadding(0, dp(6), 0, 0);
+        sessionsPagerRow.addView(makeSoftButton("‹ 上一页", v -> {
+            if (sessionsPageIdx > 0) {
+                sessionsPageIdx--;
+                renderSessionsPage();
+            }
+        }));
+        sessionsPageInfoTv = new TextView(this);
+        sessionsPageInfoTv.setTextColor(COL_MUTED);
+        sessionsPageInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        sessionsPageInfoTv.setPadding(dp(14), 0, dp(14), 0);
+        sessionsPagerRow.addView(sessionsPageInfoTv);
+        sessionsPagerRow.addView(makeSoftButton("下一页 ›", v -> {
+            int pagesCnt = Math.max(1, (cachedSessions.size() + SESSIONS_PER_PAGE - 1) / SESSIONS_PER_PAGE);
+            if (sessionsPageIdx + 1 < pagesCnt) {
+                sessionsPageIdx++;
+                renderSessionsPage();
+            }
+        }));
+        sessionsPagerRow.setVisibility(View.GONE);
+        sesCard.addView(sessionsPagerRow);
+
+        profSubPages.add(addCard);
+        profSubPages.add(sesCard);
+        subHost.addView(addCard);
+        subHost.addView(sesCard);
+        page.addView(subHost);
+        selectProfilesSubTab(0);
+        return page;
+    }
+
+    private void selectProfilesSubTab(int idx) {
+        for (int i = 0; i < profSubPages.size(); i++) {
+            boolean active = (i == idx);
+            profSubPages.get(i).setVisibility(active ? View.VISIBLE : View.GONE);
+            styleSubTabChip(profSubTabs.get(i), active);
+        }
     }
 
     private void showAppPickerDialog() {
@@ -1280,23 +1578,115 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         }
         Collections.sort(choices);
 
-        CharSequence[] items = new CharSequence[choices.size()];
-        for (int i = 0; i < choices.size(); i++) {
-            AppChoice c = choices.get(i);
-            items[i] = c.label + "  (" + c.pkg + ")";
-        }
+        // Zero-scroll 2x4 paged grid dialog (8 apps per page)
+        final int pageSize = 8;
+        final int totalPages = Math.max(1, (choices.size() + pageSize - 1) / pageSize);
+        final int[] curPage = new int[] { 0 };
 
-        new AlertDialog.Builder(this)
+        LinearLayout dlgRoot = new LinearLayout(this);
+        dlgRoot.setOrientation(LinearLayout.VERTICAL);
+        dlgRoot.setBackgroundColor(COL_SURFACE);
+        dlgRoot.setPadding(dp(16), dp(14), dp(16), dp(12));
+
+        LinearLayout gridBox = new LinearLayout(this);
+        gridBox.setOrientation(LinearLayout.VERTICAL);
+        dlgRoot.addView(gridBox);
+
+        LinearLayout navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = dp(10);
+        navRow.setLayoutParams(nlp);
+
+        TextView pageInfo = new TextView(this);
+        pageInfo.setTextColor(COL_MUTED);
+        pageInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pageInfo.setGravity(Gravity.CENTER);
+        pageInfo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("选择要绑定方案的游戏 / 应用")
-                .setItems(items, (dialog, which) -> {
-                    if (which >= 0 && which < choices.size()) {
-                        AppChoice picked = choices.get(which);
-                        profileLabelEdit.setText(picked.label);
-                        profilePkgEdit.setText(picked.pkg);
+                .setView(dlgRoot)
+                .create();
+
+        Runnable[] renderRef = new Runnable[1];
+        renderRef[0] = () -> {
+            gridBox.removeAllViews();
+            int start = curPage[0] * pageSize;
+            int end = Math.min(choices.size(), start + pageSize);
+            for (int r = 0; r < 4; r++) {
+                LinearLayout rowBox = new LinearLayout(this);
+                rowBox.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (r > 0) rlp.topMargin = dp(6);
+                rowBox.setLayoutParams(rlp);
+                for (int c = 0; c < 2; c++) {
+                    int idx = start + r * 2 + c;
+                    if (idx < end) {
+                        final AppChoice picked = choices.get(idx);
+                        LinearLayout cell = new LinearLayout(this);
+                        cell.setOrientation(LinearLayout.VERTICAL);
+                        cell.setPadding(dp(10), dp(7), dp(10), dp(7));
+                        cell.setFocusable(true);
+                        cell.setClickable(true);
+                        GradientDrawable cbg = new GradientDrawable();
+                        cbg.setColor(COL_SUBCARD);
+                        cbg.setCornerRadius(dp(10));
+                        cbg.setStroke(dp(1), COL_BORDER);
+                        cell.setBackground(cbg);
+                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        if (c == 1) clp.leftMargin = dp(8);
+                        cell.setLayoutParams(clp);
+
+                        TextView t1 = new TextView(this);
+                        t1.setText(picked.label);
+                        t1.setTextColor(COL_TEXT);
+                        t1.setTypeface(Typeface.DEFAULT_BOLD);
+                        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                        t1.setSingleLine(true);
+                        cell.addView(t1);
+
+                        TextView t2 = new TextView(this);
+                        t2.setText(picked.pkg);
+                        t2.setTextColor(COL_MUTED);
+                        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                        t2.setSingleLine(true);
+                        cell.addView(t2);
+
+                        cell.setOnClickListener(v -> {
+                            profileLabelEdit.setText(picked.label);
+                            profilePkgEdit.setText(picked.pkg);
+                            dlg.dismiss();
+                        });
+                        rowBox.addView(cell);
+                    } else {
+                        View empty = new View(this);
+                        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(1), 1f);
+                        if (c == 1) elp.leftMargin = dp(8);
+                        empty.setLayoutParams(elp);
+                        rowBox.addView(empty);
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                }
+                gridBox.addView(rowBox);
+            }
+            pageInfo.setText("第 " + (curPage[0] + 1) + " / " + totalPages + " 页（共 " + choices.size() + " 个）");
+        };
+
+        navRow.addView(makeSoftButton("‹ 上一页", v -> {
+            if (curPage[0] > 0) { curPage[0]--; renderRef[0].run(); }
+        }));
+        navRow.addView(pageInfo);
+        navRow.addView(makeSoftButton("下一页 ›", v -> {
+            if (curPage[0] + 1 < totalPages) { curPage[0]++; renderRef[0].run(); }
+        }));
+        navRow.addView(spaced(makeSoftButton("取消", v -> dlg.dismiss()), 10));
+        dlgRoot.addView(navRow);
+
+        renderRef[0].run();
+        dlg.show();
     }
 
     private String resolveAppName(String pkg) {
@@ -1319,12 +1709,13 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         return fallback;
     }
 
-    // ==================== PAGE 4: PC LINK ====================
+    // ==================== PAGE 4: PC LINK (ZERO SCROLL) ====================
 
     private View buildPcLinkPage() {
-        ScrollView sv = new ScrollView(this);
         LinearLayout card = makeWhiteCard(18);
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
@@ -1389,8 +1780,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         card.addView(help);
 
-        sv.addView(card);
-        return sv;
+        return card;
     }
 
     // ==================== DAEMON CALLBACKS ====================
@@ -1481,6 +1871,10 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 ? (" · 上限 " + currentFanMaxPct + "%")
                 : "";
         fanRpmTv.setText(String.format(Locale.US, "%d 转/分 (%d%%%s)", s.fan.rpm, s.fan.pct, rpmCapPart));
+        if (fanQuickSummaryTv != null) {
+            fanQuickSummaryTv.setText(String.format(Locale.US, "当前风扇：%s · %d 转/分 (%d%%%s)",
+                    UiLabels.formatFanMode(s.fan.mode, currentFanCurve), s.fan.rpm, s.fan.pct, rpmCapPart));
+        }
         if (fanCurveView != null) {
             double baseSoc = s.tempsC.soc > 5.0 ? s.tempsC.soc : s.tempsC.battery;
             double effT = Models.FanConfig.computeEffectiveFanTemp(baseSoc, s.tempsC.skin);
@@ -1700,16 +2094,31 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     }
 
     private void rebuildCpuClusterCards(Models.DeviceCaps caps) {
-        cpuClustersBox.removeAllViews();
+        chipSubTabStrip.removeAllViews();
+        chipSubContentBox.removeAllViews();
+        chipSubTabs.clear();
+        chipSubViews.clear();
         clusterViewsList.clear();
 
         int total = caps.cpuClusters.size();
-        for (Models.CpuClusterInfo ci : caps.cpuClusters) {
-            LinearLayout card = makeWhiteCardWithTopMargin(10);
+        for (int idx = 0; idx < caps.cpuClusters.size(); idx++) {
+            final int tabIdx = idx;
+            final Models.CpuClusterInfo ci = caps.cpuClusters.get(idx);
+            String clusterTitle = UiLabels.formatClusterName(ci, total);
+
+            TextView tab = makeSoftButton(clusterTitle, v -> selectChipSubTab(tabIdx));
+            chipSubTabs.add(tab);
+            chipSubTabStrip.addView(idx == 0 ? tab : spaced(tab, 8));
+
+            LinearLayout card = makeWhiteCard(18);
+            card.setPadding(dp(18), dp(14), dp(18), dp(14));
+            card.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
             LinearLayout head = new LinearLayout(this);
             head.setOrientation(LinearLayout.HORIZONTAL);
             head.setGravity(Gravity.CENTER_VERTICAL);
-            head.addView(makeSectionTitle("处理器 · " + UiLabels.formatClusterName(ci, total)));
+            head.addView(makeSectionTitle("处理器 · " + clusterTitle));
 
             TextView live = new TextView(this);
             live.setTextColor(COL_BLUE);
@@ -1731,6 +2140,10 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             LinearLayout govRow = new LinearLayout(this);
             govRow.setOrientation(LinearLayout.HORIZONTAL);
             govRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams grlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            grlp.topMargin = dp(8);
+            govRow.setLayoutParams(grlp);
             TextView gl = new TextView(this);
             gl.setText("调频策略：");
             gl.setTextColor(COL_MUTED);
@@ -1747,6 +2160,13 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             govSpin.setAdapter(adapter);
             govRow.addView(govSpin);
             card.addView(govRow);
+
+            TextView cHint = new TextView(this);
+            cHint.setText("提示：单独调节频点后会自动切换为自定义模式；若希望防止系统改回默认频率，请保持「强制锁定」开启。");
+            cHint.setTextColor(COL_MUTED);
+            cHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+            cHint.setPadding(0, dp(10), 0, 0);
+            card.addView(cHint);
 
             ClusterViews cv = new ClusterViews();
             cv.info = ci;
@@ -1781,7 +2201,6 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                     if (v instanceof TextView) ((TextView) v).setTextColor(COL_TEXT);
                     if (pos < 0 || pos >= ci.availableGovernors.size()) return;
                     String chosen = ci.availableGovernors.get(pos);
-                    // Guard against Android's async initial Spinner layout callback overwriting clocks!
                     if (!suppressUi && !cv.boundGovernor.isEmpty() && !chosen.equals(cv.boundGovernor)) {
                         cv.boundGovernor = chosen;
                         pushCluster(cv);
@@ -1790,8 +2209,23 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                 @Override public void onNothingSelected(AdapterView<?> p) {}
             });
 
-            cpuClustersBox.addView(card);
+            chipSubViews.add(card);
+            chipSubContentBox.addView(card);
         }
+
+        // Last chip sub-tab: GPU
+        final int gpuIdx = chipSubViews.size();
+        String gpuTabLabel = caps.gpu.available ? ("显卡 " + caps.gpu.model) : "显卡 GPU";
+        TextView gpuTab = makeSoftButton(gpuTabLabel, v -> selectChipSubTab(gpuIdx));
+        chipSubTabs.add(gpuTab);
+        chipSubTabStrip.addView(gpuIdx == 0 ? gpuTab : spaced(gpuTab, 8));
+        if (gpuCardView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) gpuCardView.getParent()).removeView(gpuCardView);
+        }
+        chipSubViews.add(gpuCardView);
+        chipSubContentBox.addView(gpuCardView);
+
+        selectChipSubTab(Math.min(currentChipSubTab, chipSubViews.size() - 1));
     }
 
     private void buildGpuAndFanCaps(Models.DeviceCaps caps) {
@@ -1919,7 +2353,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             for (int i = 0; i < fanPointViews.size() && i < currentFanCurve.size(); i++) {
                 Models.FanPoint pt = currentFanCurve.get(i);
                 FanPointViews fpv = fanPointViews.get(i);
-                fpv.tempTv.setText(pt.tempC + "°C");
+                fpv.tempTv.setText(pt.tempC + "°");
                 if (activeDraggingSeekBar != fpv.pctSeek) {
                     fpv.pctSeek.setProgress(Models.clamp(pt.pct, 0, 100));
                 }
@@ -1934,12 +2368,12 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(COL_TEXT);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
         tv.setFocusable(true);
         tv.setClickable(true);
-        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(26), dp(26)));
+        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
         setFocusablePillStyle(tv, COL_CHIP_BG, COL_BORDER);
         tv.setOnClickListener(onClick);
         return tv;
@@ -1948,20 +2382,31 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private void updateFanModeHighlight() {
         String detected = UiLabels.detectFanPreset(currentFanMode, currentFanCurve);
         boolean isCustom = "custom".equals(detected) || (fanCustomOpen && "curve".equalsIgnoreCase(currentFanMode));
-        styleToggleChip(btnFanAuto, "auto".equals(detected));
+        boolean isAuto = "auto".equals(detected);
+        boolean isManual = "manual".equals(detected);
+        boolean isCurve = !isAuto && !isManual;
+
+        styleToggleChip(btnFanAuto, isAuto);
         styleToggleChip(btnFanQuiet, !isCustom && "quiet".equals(detected));
         styleToggleChip(btnFanBalanced, !isCustom && "balanced".equals(detected));
         styleToggleChip(btnFanPerf, !isCustom && "performance".equals(detected));
         styleToggleChip(btnFanCustom, isCustom);
-        styleToggleChip(btnFanManual, "manual".equals(detected));
-        if (fanCapRow != null) {
-            fanCapRow.setVisibility("auto".equals(detected) ? View.GONE : View.VISIBLE);
-        }
-        if (fanManualRow != null) {
-            fanManualRow.setVisibility("manual".equals(detected) ? View.VISIBLE : View.GONE);
-        }
-        if (fanCustomBox != null) {
-            fanCustomBox.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+        styleToggleChip(btnFanManual, isManual);
+
+        if (fanCapRow != null) fanCapRow.setVisibility(isAuto ? View.GONE : View.VISIBLE);
+        if (fanAutoPane != null) fanAutoPane.setVisibility(isAuto ? View.VISIBLE : View.GONE);
+        if (fanManualPane != null) fanManualPane.setVisibility(isManual ? View.VISIBLE : View.GONE);
+        if (fanCurvePane != null) fanCurvePane.setVisibility(isCurve ? View.VISIBLE : View.GONE);
+        if (fanPointsCol != null) fanPointsCol.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+        if (fanPresetInfoCol != null) fanPresetInfoCol.setVisibility((isCurve && !isCustom) ? View.VISIBLE : View.GONE);
+        if (fanPresetDescTv != null && isCurve && !isCustom) {
+            if ("quiet".equals(detected)) {
+                fanPresetDescTv.setText("安静优先曲线\n\n48°C 以下停转无声，中载仅 16%–28% 低速轻风，适合夜间或轻度游戏。");
+            } else if ("performance".equals(detected)) {
+                fanPresetDescTv.setText("强力降温曲线\n\n待机仅 12% 轻转不吵，高负载主动提速压温，适合高帧性能与满血释放。");
+            } else {
+                fanPresetDescTv.setText("均衡散热曲线（推荐）\n\n44°C 以下停转静音，长玩大型 3D 维持 22%–55% 柔和散热，噪声与温控平衡。");
+            }
         }
     }
 
@@ -1980,23 +2425,40 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     }
 
     private void renderProfilesList(List<Object> raw) {
+        cachedProfiles.clear();
+        if (raw != null) {
+            for (Object o : raw) {
+                if (o instanceof Map) {
+                    @SuppressWarnings("unchecked")
+                    Models.AppProfile ap = Models.AppProfile.fromMap((Map<String, Object>) o);
+                    cachedProfiles.add(ap);
+                }
+            }
+        }
+        renderProfilesPage();
+    }
+
+    private void renderProfilesPage() {
         profilesListBox.removeAllViews();
-        if (raw == null || raw.isEmpty()) {
+        if (cachedProfiles.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("还没有保存任何游戏方案。先选好模式，再点上方「选择游戏」保存即可。");
             empty.setTextColor(COL_MUTED);
-            empty.setPadding(0, dp(10), 0, 0);
+            empty.setPadding(0, dp(12), 0, 0);
             profilesListBox.addView(empty);
+            profilesPagerRow.setVisibility(View.GONE);
             return;
         }
-        for (Object o : raw) {
-            if (!(o instanceof Map)) continue;
-            @SuppressWarnings("unchecked")
-            Models.AppProfile ap = Models.AppProfile.fromMap((Map<String, Object>) o);
+        int totalPages = Math.max(1, (cachedProfiles.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
+        profilesPageIdx = Models.clamp(profilesPageIdx, 0, totalPages - 1);
+        int start = profilesPageIdx * PROFILES_PER_PAGE;
+        int end = Math.min(cachedProfiles.size(), start + PROFILES_PER_PAGE);
+        for (int i = start; i < end; i++) {
+            final Models.AppProfile ap = cachedProfiles.get(i);
             LinearLayout r = new LinearLayout(this);
             r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL);
-            r.setPadding(dp(10), dp(8), dp(10), dp(8));
+            r.setPadding(dp(10), dp(7), dp(10), dp(7));
             GradientDrawable rbg = new GradientDrawable();
             rbg.setColor(COL_SUBCARD);
             rbg.setCornerRadius(dp(10));
@@ -2015,47 +2477,71 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
                     + (ap.autoTdp.enabled ? ("智能稳帧 " + ap.autoTdp.targetFps + "帧") : "固定性能方案")
                     + " · 风扇:" + UiLabels.formatFanMode(ap.fan.mode, ap.fan.curve));
             tv.setTextColor(COL_TEXT);
+            tv.setSingleLine(true);
             tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             r.addView(tv);
             r.addView(makeSmallPillBtn("删除", COL_RED_SOFT, COL_RED, COL_RED_BORDER, v -> client.deleteProfile(ap.pkg)));
             profilesListBox.addView(r);
         }
+        profilesPagerRow.setVisibility(totalPages > 1 ? View.VISIBLE : View.GONE);
+        profilesPageInfoTv.setText("第 " + (profilesPageIdx + 1) + " / " + totalPages + " 页（共 " + cachedProfiles.size() + " 项）");
     }
 
     private void loadSessionsList() {
         client.listSessions(resp -> {
-            sessionsListBox.removeAllViews();
+            cachedSessions.clear();
             List<Object> list = JsonUtil.list(resp, "sessions");
-            if (list == null || list.isEmpty()) {
-                TextView empty = new TextView(this);
-                empty.setText("暂无测帧记录。点击右上角「● 测帧录制」或通过悬浮窗即可开始记录。");
-                empty.setTextColor(COL_MUTED);
-                empty.setPadding(0, dp(8), 0, 0);
-                sessionsListBox.addView(empty);
-                return;
+            if (list != null) {
+                for (Object o : list) {
+                    if (o instanceof Map) {
+                        @SuppressWarnings("unchecked")
+                        Models.SessionSummary s = Models.SessionSummary.fromMap((Map<String, Object>) o);
+                        cachedSessions.add(s);
+                    }
+                }
             }
-            for (Object o : list) {
-                if (!(o instanceof Map)) continue;
-                @SuppressWarnings("unchecked")
-                Models.SessionSummary s = Models.SessionSummary.fromMap((Map<String, Object>) o);
-                TextView tv = new TextView(this);
-                tv.setTypeface(Typeface.MONOSPACE);
-                tv.setTextColor(COL_TEXT);
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                tv.setPadding(dp(10), dp(7), dp(10), dp(7));
-                GradientDrawable bg = new GradientDrawable();
-                bg.setColor(COL_SUBCARD);
-                bg.setCornerRadius(dp(9));
-                tv.setBackground(bg);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.topMargin = dp(5);
-                tv.setLayoutParams(lp);
-                tv.setText(String.format(Locale.US, "%s (%d秒)  ·  平均 %.1f帧  低帧 %.1f  ·  功耗 %.1fW  ·  最高 %.0f°C",
-                        s.label, s.durationSec, s.avgFps, s.fps1Low, s.avgPowerW, s.peakSocTempC));
-                sessionsListBox.addView(tv);
-            }
+            renderSessionsPage();
         });
+    }
+
+    private void renderSessionsPage() {
+        sessionsListBox.removeAllViews();
+        if (cachedSessions.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无测帧记录。点击右上角「● 测帧录制」或通过悬浮窗即可开始记录。");
+            empty.setTextColor(COL_MUTED);
+            empty.setPadding(0, dp(12), 0, 0);
+            sessionsListBox.addView(empty);
+            sessionsPagerRow.setVisibility(View.GONE);
+            return;
+        }
+        int totalPages = Math.max(1, (cachedSessions.size() + SESSIONS_PER_PAGE - 1) / SESSIONS_PER_PAGE);
+        sessionsPageIdx = Models.clamp(sessionsPageIdx, 0, totalPages - 1);
+        int start = sessionsPageIdx * SESSIONS_PER_PAGE;
+        int end = Math.min(cachedSessions.size(), start + SESSIONS_PER_PAGE);
+        for (int i = start; i < end; i++) {
+            Models.SessionSummary s = cachedSessions.get(i);
+            TextView tv = new TextView(this);
+            tv.setTypeface(Typeface.MONOSPACE);
+            tv.setTextColor(COL_TEXT);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tv.setSingleLine(true);
+            tv.setPadding(dp(10), dp(7), dp(10), dp(7));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(COL_SUBCARD);
+            bg.setCornerRadius(dp(9));
+            bg.setStroke(dp(1), COL_BORDER);
+            tv.setBackground(bg);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(6);
+            tv.setLayoutParams(lp);
+            tv.setText(String.format(Locale.US, "%s (%d秒)  ·  平均 %.1f帧  低帧 %.1f  ·  功耗 %.1fW  ·  最高 %.0f°C",
+                    s.label, s.durationSec, s.avgFps, s.fps1Low, s.avgPowerW, s.peakSocTempC));
+            sessionsListBox.addView(tv);
+        }
+        sessionsPagerRow.setVisibility(totalPages > 1 ? View.VISIBLE : View.GONE);
+        sessionsPageInfoTv.setText("第 " + (sessionsPageIdx + 1) + " / " + totalPages + " 页（共 " + cachedSessions.size() + " 条）");
     }
 
     // ==================== OSD & NAVIGATION ====================
@@ -2117,6 +2603,35 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     }
 
     // ==================== LIGHT BENTO UI HELPERS ====================
+
+    private LinearLayout makeSubTabBar() {
+        LinearLayout bar = makeWhiteCard(14);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return bar;
+    }
+
+    private TextView makeSubTabChip(String text, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(16), dp(6), dp(16), dp(6));
+        tv.setFocusable(true);
+        tv.setClickable(true);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tv.setOnClickListener(onClick);
+        return tv;
+    }
+
+    private void styleSubTabChip(TextView tv, boolean active) {
+        tv.setTextColor(active ? 0xFFFFFFFF : COL_TEXT);
+        setFocusablePillStyle(tv, active ? COL_BLUE : COL_CHIP_BG, active ? COL_BLUE : COL_BORDER);
+    }
 
     private LinearLayout makeWhiteCard(int radiusDp) {
         LinearLayout l = new LinearLayout(this);
