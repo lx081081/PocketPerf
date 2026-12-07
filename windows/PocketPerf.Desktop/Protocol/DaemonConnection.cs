@@ -24,6 +24,7 @@ public sealed class DaemonConnection : IDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
     private int _nextId;
+    private int _connGen;
 
     public bool IsConnected => _client?.Connected == true;
     public DeviceCaps? DeviceCaps { get; private set; }
@@ -38,6 +39,7 @@ public sealed class DaemonConnection : IDisposable
     public async Task<(bool Ok, string Error)> ConnectAsync(string host, int port, string pin, string transportLabel, CancellationToken ct = default)
     {
         Disconnect(notify: false);
+        int gen = Volatile.Read(ref _connGen);
         TransportLabel = transportLabel;
         try
         {
@@ -46,19 +48,26 @@ public sealed class DaemonConnection : IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             await tcp.ConnectAsync(host, port, timeoutCts.Token);
 
+            if (Volatile.Read(ref _connGen) != gen)
+            {
+                try { tcp.Close(); } catch { }
+                return (false, "连接已取消");
+            }
+
             var stream = tcp.GetStream();
             _client = tcp;
             _reader = new StreamReader(stream, Encoding.UTF8, false, 16384);
             _writer = new StreamWriter(stream, new UTF8Encoding(false), 8192) { NewLine = "\n" };
-            _cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            _cts = cts;
 
-            _ = Task.Run(() => ReadLoopAsync(_cts.Token));
+            _ = Task.Run(() => ReadLoopAsync(gen, _reader, cts.Token));
 
             var resp = await SendRpcAsync(new Dictionary<string, object?>
             {
                 ["type"] = "hello",
                 ["client"] = "win-desktop",
-                ["version"] = "0.0.2",
+                ["version"] = "0.0.3",
                 ["pin"] = pin ?? ""
             }, TimeSpan.FromSeconds(5));
 
@@ -100,20 +109,23 @@ public sealed class DaemonConnection : IDisposable
 
         try
         {
+            var effTimeout = timeout ?? TimeSpan.FromSeconds(6);
+            using var writeCts = new CancellationTokenSource(effTimeout);
             string line = JsonSerializer.Serialize(payload);
-            await _writeLock.WaitAsync();
+            await _writeLock.WaitAsync(writeCts.Token);
             try
             {
-                if (_writer == null) return null;
-                await _writer.WriteLineAsync(line);
-                await _writer.FlushAsync();
+                var w = _writer;
+                if (w == null) return null;
+                await w.WriteLineAsync(line.AsMemory(), writeCts.Token);
+                await w.FlushAsync(writeCts.Token);
             }
             finally
             {
                 _writeLock.Release();
             }
 
-            var waitTask = Task.Delay(timeout ?? TimeSpan.FromSeconds(6));
+            var waitTask = Task.Delay(effTimeout, writeCts.Token);
             var done = await Task.WhenAny(tcs.Task, waitTask);
             if (done == tcs.Task)
             {
@@ -144,16 +156,17 @@ public sealed class DaemonConnection : IDisposable
         return -1;
     }
 
-    private async Task ReadLoopAsync(CancellationToken ct)
+    private async Task ReadLoopAsync(int gen, StreamReader reader, CancellationToken ct)
     {
         string reason = "连接已关闭";
         try
         {
-            while (!ct.IsCancellationRequested && _reader != null)
+            while (!ct.IsCancellationRequested && Volatile.Read(ref _connGen) == gen)
             {
-                var line = await _reader.ReadLineAsync(ct);
+                var line = await reader.ReadLineAsync(ct);
                 if (line == null) break;
                 if (string.IsNullOrWhiteSpace(line)) continue;
+                if (Volatile.Read(ref _connGen) != gen) return;
 
                 try
                 {
@@ -200,29 +213,42 @@ public sealed class DaemonConnection : IDisposable
         }
         catch (Exception ex)
         {
+            if (ct.IsCancellationRequested || Volatile.Read(ref _connGen) != gen) return;
             reason = ex.Message;
         }
         finally
         {
-            foreach (var kv in _pending)
+            // Never let a superseded/old ReadLoop tear down or notify on a newer connection!
+            if (Volatile.Read(ref _connGen) == gen)
             {
-                kv.Value.TrySetCanceled();
+                foreach (var kv in _pending)
+                {
+                    kv.Value.TrySetCanceled();
+                }
+                _pending.Clear();
+                Disconnect(notify: false);
+                Disconnected?.Invoke(reason);
             }
-            _pending.Clear();
-            Disconnect(notify: false);
-            Disconnected?.Invoke(reason);
         }
     }
 
     public void Disconnect(bool notify = true)
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _writer?.Dispose(); } catch { }
-        try { _reader?.Dispose(); } catch { }
-        try { _client?.Close(); } catch { }
-        _writer = null;
-        _reader = null;
-        _client = null;
+        Interlocked.Increment(ref _connGen);
+        var cts = Interlocked.Exchange(ref _cts, null);
+        var writer = Interlocked.Exchange(ref _writer, null);
+        var reader = Interlocked.Exchange(ref _reader, null);
+        var client = Interlocked.Exchange(ref _client, null);
+        try { cts?.Cancel(); } catch { }
+        try { writer?.Dispose(); } catch { }
+        try { reader?.Dispose(); } catch { }
+        try { client?.Close(); } catch { }
+        try { cts?.Dispose(); } catch { }
+        foreach (var kv in _pending)
+        {
+            kv.Value.TrySetCanceled();
+        }
+        _pending.Clear();
         if (notify) Disconnected?.Invoke("已手动断开连接");
     }
 

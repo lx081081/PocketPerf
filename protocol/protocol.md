@@ -1,6 +1,6 @@
 # PocketPerf Protocol v1 (TCP / JSON-Lines)
 
-> 对应版本：`v0.0.2`（早期测试版 / Early Preview）
+> 对应版本：`v0.0.3`（早期测试版 / Early Preview）
 
 All messages between the handheld `DaemonMain` server and clients (on-device Android App/OSD, Windows Desktop Client over USB `adb forward` or LAN Wi-Fi) are **UTF-8 single-line JSON objects terminated by `\n`**.
 
@@ -16,13 +16,14 @@ All messages between the handheld `DaemonMain` server and clients (on-device And
   ```
   - Non-loopback clients **MUST** authenticate with `{"type":"hello","pin":"123456"}` or `{"type":"auth","pin":"123456"}` before receiving telemetry or sending control commands.
   - PIN verification uses constant-time comparison (`MessageDigest.isEqual`) with brute-force protection (**5 consecutive failed non-loopback attempts trigger a 15-second lockout and disconnect**).
-  - Sensitive commands (`set_remote_access`, `shutdown`) are restricted to loopback connections only.
+- **Backpressure & Freezer Resilience**: Each connected client uses an independent non-blocking bounded `OutboundQueue` + dedicated writer thread (`64 KB` send buffer, auto-evicting stalled/frozen clients after ~10 s) so Android Cached Apps Freezer or a stalled Wi-Fi peer can never block the 500 ms telemetry/thermal control loop.
+- **Sensitive Command Isolation**: Sensitive commands (`set_remote_access`, `shutdown`) are restricted to loopback connections only.
 
 ## 2. Handshake & Capabilities
 
 Client sends:
 ```json
-{"id":1,"type":"hello","client":"win-desktop","version":"0.0.2","pin":"123456"}
+{"id":1,"type":"hello","client":"win-desktop","version":"0.0.3","pin":"123456"}
 ```
 
 Server replies with `hello_ack` containing dynamically-discovered hardware capabilities + current state:
@@ -32,7 +33,7 @@ Server replies with `hello_ack` containing dynamically-discovered hardware capab
   "type": "hello_ack",
   "ok": true,
   "protocolVersion": 1,
-  "daemonVersion": "0.0.2",
+  "daemonVersion": "0.0.3",
   "device": {
     "model": "Pocket FIT Elite",
     "device": "PocketFITElite",
@@ -162,11 +163,12 @@ Server replies with `hello_ack` containing dynamically-discovered hardware capab
 | `set_auto_tdp` | `enabled`, `targetFps`, `aggressiveness` (`efficient`/`balanced`/`smooth`), `maxTempC` (`55`–`94`), `maxPowerW` (`0`–`35`) | Configure asymmetric closed-loop Auto-TDP FPS governor; `maxTempC`/`maxPowerW` sync bidirectionally with the global Thermal Cruise wall |
 | `set_thermal_control` | `relaxEnabled`, `cruiseEnabled`, `cruiseSocTempC` (`55`–`94`), `cruiseMaxPowerW` (`0`–`35`), `safetySocTempC`, `safetyBatTempC`, `autoRecover` | Configure thermal-wall relaxation & quadratic marginal-cost thermal cruise with hardware safety cutoffs; `cruiseSocTempC`/`cruiseMaxPowerW` sync bidirectionally with Auto-TDP |
 | `apply_preset` | `preset` (`powersave`/`balanced`/`sweetspot`/`emulator`/`performance`/`max`/`stock`) | Apply one-click preset across CPU/GPU/Fan/Thermal/Sched/Auto-TDP |
-| `set_sched_profile` | `profile` (`stock`/`balanced`/`gaming`/`ultra`) | Tune kernel WALT / scheduler boost profile |
-| `set_guard` | `enabled` | Toggle anti-override frequency guard loop |
+| `set_sched_profile` | `profile` (`stock`/`prime_balanced`/`prime_aggressive`) | Tune Qualcomm WALT & `top-app` uclamp scheduler boost profile |
+| `set_guard` | `enabled` | Toggle anti-override frequency guard loop (auto-detects kernel `PM_QOS` min floors) |
 | `reset_override_count` | *(none)* | Reset system frequency-override counter |
 | `set_sample_rate` | `intervalMs` (`200`–`2000`) | Adjust telemetry sampling interval |
-| `save_profile` | `pkg`, `label`, `cpuTargets?`, `gpuTarget?`, `fan?`, `autoTdp?` | Save per-app/per-game profile (auto-applied on foreground change) |
+| `save_profile` | `pkg`, `label`, `preset?`, `schedProfile?`, `thermalControl?`, `cpuTargets?`, `gpuTarget?`, `fan?` (`mode`: `inherit`/`curve`/`manual`/`auto`), `autoTdp?` | Save per-app/per-game profile (auto-applied on foreground change; restores full global snapshot on exit) |
+| `apply_profile` | `pkg` | Immediately apply a saved per-game profile for live testing |
 | `delete_profile` | `pkg` | Delete a per-app profile |
 | `list_packages` | *(none)* | Return installed packages on handheld |
 | `start_record` | `label?` | Start performance recording session (persisted on handheld) |

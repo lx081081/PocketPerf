@@ -22,17 +22,21 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * PocketPerf Privileged Core Engine (runs via /system/bin/app_process).
@@ -52,12 +56,21 @@ public final class DaemonMain {
     private final SessionRecorder recorder;
     private final PinRateLimiter pinLimiter = new PinRateLimiter(5, 15_000L);
 
+    private static final int MAX_CLIENTS = 16;
+    private static final int PRE_AUTH_TIMEOUT_MS = 10_000;
+
     private final Set<ClientSession> clients = new CopyOnWriteArraySet<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "PocketPerf-Loop");
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService beaconExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PocketPerf-Beacon");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean beaconInFlight = new AtomicBoolean(false);
 
     private volatile boolean running = true;
     private volatile boolean lanEnabled = false;
@@ -179,30 +192,40 @@ public final class DaemonMain {
             sample.recording = recorder.isRecording();
             sample.recordElapsedSec = recorder.getElapsedSec();
 
-            // 5. Record if active
+            // 5 & 6. Serialize once, record if active, and push telemetry non-blockingly to authenticated clients
+            String serializedSample = (sample.recording || !clients.isEmpty())
+                    ? JsonUtil.stringify(sample.toMap()) : null;
             if (sample.recording) {
-                recorder.onSample(sample);
+                if (recorder.onSample(sample, serializedSample)) {
+                    broadcastStateUpdate();
+                }
             }
-
-            // 6. Push telemetry to all authenticated connected clients
-            if (!clients.isEmpty()) {
-                String line = JsonUtil.stringify(sample.toMap());
+            if (!clients.isEmpty() && serializedSample != null) {
                 for (ClientSession c : clients) {
                     if (c.authenticated) {
-                        c.sendLine(line);
+                        c.sendTelemetry(serializedSample);
                     }
                 }
             }
 
-            // 7. Broadcast LAN discovery UDP beacon every 2s if LAN mode is enabled
+            // 7. Broadcast LAN discovery UDP beacon asynchronously every 2s if LAN mode is enabled
             if (lanEnabled && (nowMs - lastBeaconMs) >= 2000L) {
                 lastBeaconMs = nowMs;
-                String prevIp = sysfs.getCaps().lanIp;
-                sysfs.refreshLanIp();
-                if (!sysfs.getCaps().lanIp.equals(prevIp)) {
-                    broadcastStateUpdate();
+                if (beaconInFlight.compareAndSet(false, true)) {
+                    beaconExec.execute(() -> {
+                        try {
+                            String prevIp = sysfs.getCaps().lanIp;
+                            sysfs.refreshLanIp();
+                            if (!sysfs.getCaps().lanIp.equals(prevIp)) {
+                                broadcastStateUpdate();
+                            }
+                            sendLanBeacon();
+                        } catch (Throwable ignored) {
+                        } finally {
+                            beaconInFlight.set(false);
+                        }
+                    });
                 }
-                sendLanBeacon();
             }
         } catch (Throwable t) {
             System.err.println("[PocketPerf] tick error: " + t);
@@ -224,7 +247,13 @@ public final class DaemonMain {
 
                 while (running && !ss.isClosed()) {
                     Socket sock = ss.accept();
+                    if (clients.size() >= MAX_CLIENTS) {
+                        try { sock.close(); } catch (Exception ignored) {}
+                        continue;
+                    }
                     sock.setTcpNoDelay(true);
+                    try { sock.setSendBufferSize(65536); } catch (Exception ignored) {}
+                    try { sock.setSoTimeout(PRE_AUTH_TIMEOUT_MS); } catch (Exception ignored) {}
                     ClientSession session = new ClientSession(sock);
                     clients.add(session);
                     Thread t = new Thread(session, "PocketPerf-Client-" + sock.getPort());
@@ -388,7 +417,7 @@ public final class DaemonMain {
         String line = JsonUtil.stringify(ev);
         for (ClientSession c : clients) {
             if (c.authenticated) {
-                c.sendLine(line);
+                c.sendControl(line);
             }
         }
     }
@@ -400,7 +429,7 @@ public final class DaemonMain {
         if ("discover".equals(type)) {
             if (lanEnabled || client.isLoopback) {
                 sysfs.refreshLanIp();
-                client.sendLine(JsonUtil.stringify(buildBeaconPayload()));
+                client.sendControl(JsonUtil.stringify(buildBeaconPayload()));
             }
             return;
         }
@@ -420,6 +449,7 @@ public final class DaemonMain {
                     pinLimiter.recordSuccess();
                 }
                 client.authenticated = true;
+                try { client.socket.setSoTimeout(0); } catch (Exception ignored) {}
                 sysfs.refreshLanIp();
                 sysfs.getCaps().lanEnabled = lanEnabled;
                 sysfs.getCaps().lanPin = lanPin;
@@ -432,7 +462,7 @@ public final class DaemonMain {
                 ack.put("daemonVersion", Models.DAEMON_VERSION);
                 ack.put("device", sysfs.getCaps().toMap());
                 ack.put("state", buildFullState());
-                client.sendLine(JsonUtil.stringify(ack));
+                client.sendControl(JsonUtil.stringify(ack));
             } else {
                 boolean lockedNow = pinLimiter.recordFailure(nowMs);
                 String err = lockedNow
@@ -554,22 +584,50 @@ public final class DaemonMain {
 
         if ("save_profile".equals(type)) {
             Models.AppProfile ap = Models.AppProfile.fromMap(req);
-            // If profile omitted explicit CPU/GPU/Fan/AutoTDP, capture current tuning!
-            if (ap.cpuTargets.isEmpty()) {
-                for (Models.CpuClusterTarget c : tuning.getCpuTargets()) ap.cpuTargets.add(c.copy());
-            }
-            if (ap.gpuTarget.maxHz <= 0) {
-                ap.gpuTarget = tuning.getGpuTarget().copy();
-            }
-            if (!req.containsKey("fan")) {
-                ap.fan = tuning.getFanConfig().copy();
-            }
-            if (!req.containsKey("autoTdp")) {
-                ap.autoTdp = tuning.getAutoTdpConfig().copy();
+            boolean presetBound = TuningController.isBuiltInPreset(ap.preset);
+            if (!presetBound) {
+                // Capture current live tuning snapshot for custom / current-state profile saves
+                if (ap.preset == null || ap.preset.isEmpty()) {
+                    ap.preset = tuning.getActivePreset();
+                }
+                if (ap.cpuTargets.isEmpty()) {
+                    for (Models.CpuClusterTarget c : tuning.getCpuTargets()) ap.cpuTargets.add(c.copy());
+                }
+                if (ap.gpuTarget.maxHz <= 0) {
+                    ap.gpuTarget = tuning.getGpuTarget().copy();
+                }
+                if (!req.containsKey("fan") || ap.fan == null || "inherit".equalsIgnoreCase(ap.fan.mode)) {
+                    ap.fan = tuning.getFanConfig().copy();
+                }
+                if (!req.containsKey("autoTdp")) {
+                    ap.autoTdp = tuning.getAutoTdpConfig().copy();
+                }
+                if (ap.thermalControl == null) {
+                    ap.thermalControl = tuning.getThermalControl().copy();
+                }
+                if (ap.schedProfile == null || ap.schedProfile.isEmpty()) {
+                    ap.schedProfile = tuning.getSchedProfile();
+                }
             }
             profiles.saveProfile(ap);
+            if (JsonUtil.bool(req, "applyNow", false)) {
+                tuning.applyAppProfile(ap);
+            }
             sendAck(client, id, "ack", true, "", null);
             broadcastStateUpdate();
+            return;
+        }
+
+        if ("apply_profile".equals(type)) {
+            String pkg = JsonUtil.str(req, "pkg", "");
+            Models.AppProfile ap = profiles.getProfile(pkg);
+            if (ap != null) {
+                tuning.applyAppProfile(ap);
+                sendAck(client, id, "ack", true, "", null);
+                broadcastStateUpdate();
+            } else {
+                sendAck(client, id, "ack", false, "Profile not found", null);
+            }
             return;
         }
 
@@ -657,7 +715,10 @@ public final class DaemonMain {
 
         if ("shutdown".equals(type) && client.isLoopback) {
             sendAck(client, id, "ack", true, "", null);
-            new Thread(this::shutdown).start();
+            new Thread(() -> {
+                try { Thread.sleep(60); } catch (InterruptedException ignored) {}
+                shutdown();
+            }, "PocketPerf-Shutdown").start();
             return;
         }
 
@@ -671,7 +732,7 @@ public final class DaemonMain {
         m.put("ok", ok);
         if (error != null && !error.isEmpty()) m.put("error", error);
         if (extra != null) m.putAll(extra);
-        c.sendLine(JsonUtil.stringify(m));
+        c.sendControl(JsonUtil.stringify(m));
     }
 
     private void shutdown() {
@@ -688,6 +749,7 @@ public final class DaemonMain {
         for (ClientSession c : clients) c.close();
         clients.clear();
         scheduler.shutdownNow();
+        beaconExec.shutdownNow();
         if (recorder.isRecording()) recorder.stop();
         tuning.restoreThermalOnShutdown();
     }
@@ -765,11 +827,118 @@ public final class DaemonMain {
         }
     }
 
+    /**
+     * Bounded, strictly non-blocking outbound queue for a connected client session.
+     * Prevents a frozen background Android app (Android 16 Cached Apps Freezer) or stalled Wi-Fi peer
+     * from ever blocking the PocketPerf-Loop telemetry/thermal/fan scheduler thread.
+     * Pure concurrency logic exposed for JVM unit testing.
+     */
+    public static final class OutboundQueue {
+        public static final int ENQUEUED = 0;
+        public static final int DROPPED = 1;
+        public static final int EVICT_STALLED = 2;
+
+        private static final class Entry {
+            final String line;
+            final boolean telemetry;
+            Entry(String line, boolean telemetry) {
+                this.line = line;
+                this.telemetry = telemetry;
+            }
+        }
+
+        private final int maxTotal;
+        private final int maxTelemetry;
+        private final int maxConsecutiveDrops;
+        private final Deque<Entry> queue = new ArrayDeque<>();
+        private int pendingTelemetry = 0;
+        private int consecutiveDrops = 0;
+        private boolean closed = false;
+
+        public OutboundQueue(int maxTotal, int maxTelemetry, int maxConsecutiveDrops) {
+            this.maxTotal = Math.max(2, maxTotal);
+            this.maxTelemetry = Math.max(1, maxTelemetry);
+            this.maxConsecutiveDrops = Math.max(1, maxConsecutiveDrops);
+        }
+
+        public synchronized int offerTelemetry(String line) {
+            if (closed || line == null) return EVICT_STALLED;
+            if (pendingTelemetry >= maxTelemetry || queue.size() >= maxTotal) {
+                consecutiveDrops++;
+                if (consecutiveDrops >= maxConsecutiveDrops) {
+                    return EVICT_STALLED;
+                }
+                return DROPPED;
+            }
+            consecutiveDrops = 0;
+            queue.addLast(new Entry(line, true));
+            pendingTelemetry++;
+            notifyAll();
+            return ENQUEUED;
+        }
+
+        public synchronized int offerControl(String line) {
+            if (closed || line == null) return EVICT_STALLED;
+            if (queue.size() >= maxTotal) {
+                // Evict oldest telemetry frame to make room for ACK / state_update
+                java.util.Iterator<Entry> it = queue.iterator();
+                boolean freed = false;
+                while (it.hasNext()) {
+                    Entry e = it.next();
+                    if (e.telemetry) {
+                        it.remove();
+                        pendingTelemetry = Math.max(0, pendingTelemetry - 1);
+                        freed = true;
+                        break;
+                    }
+                }
+                if (!freed) {
+                    return EVICT_STALLED;
+                }
+            }
+            queue.addLast(new Entry(line, false));
+            notifyAll();
+            return ENQUEUED;
+        }
+
+        public synchronized String takeNext() throws InterruptedException {
+            while (!closed && queue.isEmpty()) {
+                wait();
+            }
+            if (closed && queue.isEmpty()) return null;
+            Entry e = queue.pollFirst();
+            if (e != null && e.telemetry) {
+                pendingTelemetry = Math.max(0, pendingTelemetry - 1);
+            }
+            return e != null ? e.line : null;
+        }
+
+        public synchronized String pollNextImmediate() {
+            Entry e = queue.pollFirst();
+            if (e != null && e.telemetry) {
+                pendingTelemetry = Math.max(0, pendingTelemetry - 1);
+            }
+            return e != null ? e.line : null;
+        }
+
+        public synchronized int size() {
+            return queue.size();
+        }
+
+        public synchronized void close() {
+            closed = true;
+            queue.clear();
+            pendingTelemetry = 0;
+            notifyAll();
+        }
+    }
+
     private final class ClientSession implements Runnable {
         final Socket socket;
         final boolean isLoopback;
+        final OutboundQueue outbound = new OutboundQueue(32, 4, 20);
         volatile boolean authenticated;
-        BufferedWriter writer;
+        volatile boolean closed;
 
         ClientSession(Socket socket) {
             this.socket = socket;
@@ -782,9 +951,12 @@ public final class DaemonMain {
         public void run() {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                  BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))) {
-                this.writer = bw;
+                Thread writerThread = new Thread(() -> runWriteLoop(bw), "PocketPerf-Write-" + socket.getPort());
+                writerThread.setDaemon(true);
+                writerThread.start();
+
                 String line;
-                while (running && (line = br.readLine()) != null) {
+                while (running && !closed && (line = br.readLine()) != null) {
                     line = line.trim();
                     if (line.isEmpty()) continue;
                     try {
@@ -796,24 +968,45 @@ public final class DaemonMain {
                 }
             } catch (Exception ignored) {
             } finally {
-                clients.remove(this);
                 close();
             }
         }
 
-        synchronized void sendLine(String json) {
-            if (writer == null) return;
+        private void runWriteLoop(BufferedWriter bw) {
             try {
-                writer.write(json);
-                writer.write('\n');
-                writer.flush();
-            } catch (Exception e) {
-                clients.remove(this);
+                while (running && !closed) {
+                    String json = outbound.takeNext();
+                    if (json == null) break;
+                    bw.write(json);
+                    bw.write('\n');
+                    bw.flush();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                close();
+            }
+        }
+
+        void sendTelemetry(String json) {
+            int res = outbound.offerTelemetry(json);
+            if (res == OutboundQueue.EVICT_STALLED) {
+                System.err.println("[PocketPerf] Evicting stalled/frozen client " + socket.getRemoteSocketAddress());
+                close();
+            }
+        }
+
+        void sendControl(String json) {
+            int res = outbound.offerControl(json);
+            if (res == OutboundQueue.EVICT_STALLED) {
                 close();
             }
         }
 
         void close() {
+            if (closed) return;
+            closed = true;
+            clients.remove(this);
+            outbound.close();
             try { socket.close(); } catch (Exception ignored) {}
         }
     }

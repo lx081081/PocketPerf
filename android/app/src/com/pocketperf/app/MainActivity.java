@@ -10,11 +10,13 @@ import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -24,6 +26,7 @@ import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Spinner;
@@ -79,9 +82,12 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
     private final DaemonClient client = new DaemonClient();
     private final Map<String, String> appNameCache = new HashMap<>();
+    private final Map<String, Drawable> appIconCache = new HashMap<>();
     private Models.DeviceCaps caps;
     private Models.TelemetrySample lastSample;
     private boolean suppressUi = false;
+    private volatile boolean isStarted = false;
+    private volatile boolean appPickerLoading = false;
     private SeekBar activeDraggingSeekBar = null;
     private boolean autoUpgradedDaemon = false;
     private int lastOverrideCount = 0;
@@ -160,16 +166,33 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     private int selectedTdpFps = 60;
     private String selectedTdpAggr = "balanced";
 
-    // Page 3: Multi-level Per-Game Profiles & Recordings (2 sub-pages + pagination, zero scroll)
-    private static final int PROFILES_PER_PAGE = 4;
+    // Page 3: Multi-level Per-Game Profiles & Recordings (2-pane visual game library + paged sessions, zero scroll)
+    private static final int PROFILES_PER_PAGE = 6;
     private static final int SESSIONS_PER_PAGE = 5;
     private final List<TextView> profSubTabs = new ArrayList<>();
     private final List<View> profSubPages = new ArrayList<>();
-    private EditText profilePkgEdit, profileLabelEdit;
-    private LinearLayout profilesListBox, profilesPagerRow;
+    private TextView profFilterBtnAll, profFilterBtnConfigured;
+    private LinearLayout profGridBox, profilesPagerRow, profEditorBox, profEmptyBox;
     private TextView profilesPageInfoTv;
+    private ImageView profSelIconIv;
+    private TextView profSelTitleTv, profSelPkgTv, profSelBadgeTv, profDeleteBtn;
+    private final Map<String, TextView> profPresetChips = new LinkedHashMap<>();
+    private final List<TextView> profFpsChips = new ArrayList<>();
+    private final Map<String, TextView> profFanChips = new LinkedHashMap<>();
+    private TextView profTempValTv, profPowerValTv, profDraftSummaryTv;
     private final List<Models.AppProfile> cachedProfiles = new ArrayList<>();
+    private final Map<String, Models.AppProfile> profileByPkg = new LinkedHashMap<>();
+    private final List<AppChoice> installedApps = new ArrayList<>();
+    private boolean installedAppsLoaded = false;
+    private boolean profFilterConfiguredOnly = false;
     private int profilesPageIdx = 0;
+    private String profSelectedPkg = "";
+    private String profSelectedLabel = "";
+    private String profDraftPreset = "sweetspot";
+    private int profDraftTargetFps = 0;
+    private String profDraftFanMode = "inherit";
+    private int profDraftMaxTempC = 88;
+    private double profDraftMaxPowerW = 17.5;
 
     private LinearLayout sessionsListBox, sessionsPagerRow;
     private TextView sessionsPageInfoTv;
@@ -218,7 +241,15 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         super.onCreate(savedInstanceState);
         setContentView(buildRootLayout());
         client.setListener(this);
-        bootstrapAndConnect(false);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        isStarted = true;
+        if (!client.isConnected()) {
+            bootstrapAndConnect(false);
+        }
     }
 
     @Override
@@ -228,9 +259,19 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        isStarted = false;
+        // Release loopback socket while backgrounded so Android 16 Cached Apps Freezer
+        // never leaves an unread TCP socket queued against the persistent daemon.
+        client.disconnect();
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
-        client.disconnect();
+        isStarted = false;
+        client.shutdown();
     }
 
     private void bootstrapAndConnect(boolean forceRestart) {
@@ -239,6 +280,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         new Thread(() -> {
             PrivilegeBootstrap.LaunchResult res = PrivilegeBootstrap.ensureDaemonRunning(this, forceRestart);
             runOnUiThread(() -> {
+                if (!isStarted || isFinishing() || isDestroyed()) return;
                 if (res.ok) {
                     statusPill.setText("服务已启动 · 连接中");
                     setPillStyle(statusPill, COL_GREEN_SOFT, COL_GREEN, 0x00000000);
@@ -1379,7 +1421,7 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         return card;
     }
 
-    // ==================== PAGE 3: MULTI-LEVEL PROFILES & SESSIONS (PAGED, ZERO SCROLL) ====================
+    // ==================== PAGE 3: MULTI-LEVEL PROFILES & SESSIONS (2-PANE LIBRARY, ZERO SCROLL) ====================
 
     private View buildProfilesSessionsPage() {
         LinearLayout page = new LinearLayout(this);
@@ -1391,7 +1433,10 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         LinearLayout subBar = makeSubTabBar();
         profSubTabs.clear();
         profSubPages.clear();
-        TextView tProf = makeSubTabChip("分游戏方案", v -> selectProfilesSubTab(0));
+        TextView tProf = makeSubTabChip("分游戏方案", v -> {
+            selectProfilesSubTab(0);
+            if (!installedAppsLoaded) loadInstalledAppsAsync(false);
+        });
         TextView tSess = makeSubTabChip("本机测帧记录", v -> {
             selectProfilesSubTab(1);
             loadSessionsList();
@@ -1408,66 +1453,55 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         shlp.topMargin = dp(8);
         subHost.setLayoutParams(shlp);
 
-        // Sub-page 3-1: Per-Game Profiles (Paged, 4 per page)
-        LinearLayout addCard = makeWhiteCard(18);
-        addCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        addCard.setLayoutParams(new FrameLayout.LayoutParams(
+        // Sub-page 3-1: 2-Pane Split Master-Detail (Left: Visual Game Library Grid | Right: Per-Game Configurator)
+        LinearLayout splitRoot = new LinearLayout(this);
+        splitRoot.setOrientation(LinearLayout.HORIZONTAL);
+        splitRoot.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        addCard.addView(makeSectionTitle("分游戏自动切换方案"));
 
-        TextView profHint = new TextView(this);
-        profHint.setText("先在「性能模式」或「智能稳帧」调好参数，再点下方「选择游戏」保存；以后打开该游戏自动生效，退出自动恢复。");
-        profHint.setTextColor(COL_MUTED);
-        profHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
-        profHint.setPadding(0, dp(3), 0, dp(8));
-        addCard.addView(profHint);
+        // ---- Left Pane: Visual Game Library (2x3 paged grid with real app icons) ----
+        LinearLayout leftCard = makeWhiteCard(18);
+        leftCard.setPadding(dp(10), dp(9), dp(10), dp(8));
+        leftCard.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.98f));
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        profileLabelEdit = makeLightInput("游戏名称（可点右侧选择）");
-        profileLabelEdit.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1.0f));
-        profilePkgEdit = makeLightInput("应用包名（自动填入）");
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(36), 1.15f);
-        plp.leftMargin = dp(6);
-        profilePkgEdit.setLayoutParams(plp);
+        profFilterBtnAll = makeCompactChip("全部游戏", v -> {
+            profFilterConfiguredOnly = false;
+            profilesPageIdx = 0;
+            renderProfilesPage();
+        });
+        profFilterBtnConfigured = makeCompactChip("已配置 (0)", v -> {
+            profFilterConfiguredOnly = true;
+            profilesPageIdx = 0;
+            renderProfilesPage();
+        });
+        filterRow.addView(profFilterBtnAll);
+        filterRow.addView(spaced(profFilterBtnConfigured, 5));
 
-        row.addView(profileLabelEdit);
-        row.addView(profilePkgEdit);
-        row.addView(spaced(makeSoftButton("选择游戏", v -> showAppPickerDialog()), 6));
-        row.addView(spaced(makeSoftButton("填当前", v -> {
-            if (lastSample != null && !lastSample.fgPkg.isEmpty()) {
-                profilePkgEdit.setText(lastSample.fgPkg);
-                profileLabelEdit.setText(resolveAppName(lastSample.fgPkg));
-            } else {
-                Toast.makeText(this, "未检测到前台游戏，请点「选择游戏」", Toast.LENGTH_SHORT).show();
-            }
-        }), 6));
-        row.addView(spaced(makePrimaryButton("保存方案", v -> {
-            String pkg = profilePkgEdit.getText().toString().trim();
-            if (pkg.isEmpty()) {
-                Toast.makeText(this, "请先点「选择游戏」挑选一个游戏", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            String lbl = profileLabelEdit.getText().toString().trim();
-            String finalLabel = lbl.isEmpty() ? resolveAppName(pkg) : lbl;
-            client.saveProfile(pkg, finalLabel);
-            Toast.makeText(this, "已为「" + finalLabel + "」保存当前性能方案", Toast.LENGTH_SHORT).show();
-        }), 6));
-        addCard.addView(row);
+        View fSp = new View(this);
+        fSp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+        filterRow.addView(fSp);
 
-        profilesListBox = new LinearLayout(this);
-        profilesListBox.setOrientation(LinearLayout.VERTICAL);
-        profilesListBox.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        addCard.addView(profilesListBox);
+        filterRow.addView(makeCompactChip("刷新", v -> loadInstalledAppsAsync(true)));
+        filterRow.addView(spaced(makeCompactChip("+ 手填", v -> showManualPackageDialog()), 5));
+        leftCard.addView(filterRow);
+
+        profGridBox = new LinearLayout(this);
+        profGridBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams gblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        gblp.topMargin = dp(7);
+        profGridBox.setLayoutParams(gblp);
+        leftCard.addView(profGridBox);
 
         profilesPagerRow = new LinearLayout(this);
         profilesPagerRow.setOrientation(LinearLayout.HORIZONTAL);
         profilesPagerRow.setGravity(Gravity.CENTER);
-        profilesPagerRow.setPadding(0, dp(6), 0, 0);
-        profilesPagerRow.addView(makeSoftButton("‹ 上一页", v -> {
+        profilesPagerRow.setPadding(0, dp(5), 0, 0);
+        profilesPagerRow.addView(makeCompactChip("‹ 上页", v -> {
             if (profilesPageIdx > 0) {
                 profilesPageIdx--;
                 renderProfilesPage();
@@ -1475,20 +1509,290 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         }));
         profilesPageInfoTv = new TextView(this);
         profilesPageInfoTv.setTextColor(COL_MUTED);
-        profilesPageInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        profilesPageInfoTv.setPadding(dp(14), 0, dp(14), 0);
+        profilesPageInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+        profilesPageInfoTv.setPadding(dp(10), 0, dp(10), 0);
         profilesPagerRow.addView(profilesPageInfoTv);
-        profilesPagerRow.addView(makeSoftButton("下一页 ›", v -> {
-            int pagesCnt = Math.max(1, (cachedProfiles.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
+        profilesPagerRow.addView(makeCompactChip("下页 ›", v -> {
+            List<AppChoice> items = buildFilteredGameEntries();
+            int pagesCnt = Math.max(1, (items.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
             if (profilesPageIdx + 1 < pagesCnt) {
                 profilesPageIdx++;
                 renderProfilesPage();
             }
         }));
-        profilesPagerRow.setVisibility(View.GONE);
-        addCard.addView(profilesPagerRow);
+        leftCard.addView(profilesPagerRow);
 
-        // Sub-page 3-2: Local Benchmark Sessions (Paged, 5 per page)
+        // ---- Right Pane: Live Selected-Game Configurator (zero typing, zero page hopping!) ----
+        LinearLayout rightCard = makeWhiteCard(18);
+        rightCard.setPadding(dp(13), dp(10), dp(13), dp(9));
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.18f);
+        rclp.leftMargin = dp(8);
+        rightCard.setLayoutParams(rclp);
+
+        profEmptyBox = new LinearLayout(this);
+        profEmptyBox.setOrientation(LinearLayout.VERTICAL);
+        profEmptyBox.setGravity(Gravity.CENTER);
+        profEmptyBox.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView emptyTitle = new TextView(this);
+        emptyTitle.setText("在左侧点选一款游戏");
+        emptyTitle.setTextColor(COL_TEXT);
+        emptyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        emptyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        profEmptyBox.addView(emptyTitle);
+        TextView emptySub = new TextView(this);
+        emptySub.setText("可直接为它绑定专属性能模式、稳帧帧率、风扇曲线与控温上限；进入游戏自动生效，退出自动恢复。");
+        emptySub.setTextColor(COL_MUTED);
+        emptySub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        emptySub.setGravity(Gravity.CENTER);
+        emptySub.setPadding(dp(16), dp(6), dp(16), 0);
+        profEmptyBox.addView(emptySub);
+        rightCard.addView(profEmptyBox);
+
+        profEditorBox = new LinearLayout(this);
+        profEditorBox.setOrientation(LinearLayout.VERTICAL);
+        profEditorBox.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        profEditorBox.setVisibility(View.GONE);
+
+        // Editor Header: App Icon + Title + Package + Badge + Remove button
+        LinearLayout edHead = new LinearLayout(this);
+        edHead.setOrientation(LinearLayout.HORIZONTAL);
+        edHead.setGravity(Gravity.CENTER_VERTICAL);
+
+        profSelIconIv = new ImageView(this);
+        profSelIconIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        icLp.rightMargin = dp(9);
+        profSelIconIv.setLayoutParams(icLp);
+        edHead.addView(profSelIconIv);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        profSelTitleTv = new TextView(this);
+        profSelTitleTv.setTextColor(COL_TEXT);
+        profSelTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        profSelTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        profSelTitleTv.setSingleLine(true);
+        profSelTitleTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(profSelTitleTv);
+
+        profSelPkgTv = new TextView(this);
+        profSelPkgTv.setTextColor(COL_MUTED);
+        profSelPkgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f);
+        profSelPkgTv.setSingleLine(true);
+        profSelPkgTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        titleCol.addView(profSelPkgTv);
+        edHead.addView(titleCol);
+
+        profSelBadgeTv = new TextView(this);
+        profSelBadgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+        profSelBadgeTv.setTypeface(Typeface.DEFAULT_BOLD);
+        profSelBadgeTv.setPadding(dp(8), dp(3), dp(8), dp(3));
+        edHead.addView(profSelBadgeTv);
+
+        profDeleteBtn = makeSmallPillBtn("取消专属", COL_RED_SOFT, COL_RED, COL_RED_BORDER, v -> {
+            if (!profSelectedPkg.isEmpty()) {
+                String name = profSelectedLabel;
+                client.deleteProfile(profSelectedPkg);
+                Toast.makeText(this, "已取消「" + name + "」的专属方案（恢复跟随全局）", Toast.LENGTH_SHORT).show();
+            }
+        });
+        profDeleteBtn.setVisibility(View.GONE);
+        edHead.addView(spaced(profDeleteBtn, 6));
+        profEditorBox.addView(edHead);
+
+        // Section 1: 2x4 Performance Mode Grid (7 presets + 当前手调)
+        LinearLayout modeRow1 = new LinearLayout(this);
+        modeRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mr1Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mr1Lp.topMargin = dp(8);
+        modeRow1.setLayoutParams(mr1Lp);
+
+        LinearLayout modeRow2 = new LinearLayout(this);
+        modeRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mr2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mr2Lp.topMargin = dp(5);
+        modeRow2.setLayoutParams(mr2Lp);
+
+        profPresetChips.clear();
+        String[][] presetChoices = {
+                { "powersave", "省电静音" },
+                { "balanced", "均衡续航" },
+                { "sweetspot", "长玩推荐 ★" },
+                { "emulator", "模拟器专调" },
+                { "performance", "高帧性能" },
+                { "max", "极速满血" },
+                { "stock", "恢复原厂" },
+                { "custom", "当前手调" }
+        };
+        for (int i = 0; i < presetChoices.length; i++) {
+            final String pKey = presetChoices[i][0];
+            TextView chip = makeCompactChip(presetChoices[i][1], v -> {
+                profDraftPreset = pKey;
+                if (!"custom".equals(pKey)) {
+                    profDraftMaxTempC = UiLabels.defaultTempForPreset(pKey);
+                    profDraftMaxPowerW = UiLabels.defaultPowerForPreset(pKey);
+                }
+                refreshProfileEditorUi();
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i % 4 != 0) clp.leftMargin = dp(5);
+            chip.setLayoutParams(clp);
+            chip.setGravity(Gravity.CENTER);
+            profPresetChips.put(pKey, chip);
+            if (i < 4) modeRow1.addView(chip); else modeRow2.addView(chip);
+        }
+        profEditorBox.addView(modeRow1);
+        profEditorBox.addView(modeRow2);
+
+        // Section 2: Inline Row — Smart FPS (Auto-TDP)
+        LinearLayout fpsRow = makeInlineConfigRow("稳帧");
+        profFpsChips.clear();
+        int[] fpsVals = { 0, 30, 45, 60, 90, 120 };
+        for (int i = 0; i < fpsVals.length; i++) {
+            final int fv = fpsVals[i];
+            String lbl = (fv == 0) ? "关" : (fv + "帧");
+            TextView chip = makeCompactChip(lbl, v -> {
+                profDraftTargetFps = fv;
+                refreshProfileEditorUi();
+            });
+            chip.setTag(fv);
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) flp.leftMargin = dp(4);
+            chip.setLayoutParams(flp);
+            chip.setGravity(Gravity.CENTER);
+            profFpsChips.add(chip);
+            fpsRow.addView(chip);
+        }
+        profEditorBox.addView(fpsRow);
+
+        // Section 3: Inline Row — Fan Curve Override
+        LinearLayout fanRow = makeInlineConfigRow("风扇");
+        profFanChips.clear();
+        String[][] fanChoices = {
+                { "inherit", "跟随模式" },
+                { "quiet", "安静" },
+                { "balanced", "均衡" },
+                { "performance", "强力" },
+                { "auto", "原厂" }
+        };
+        for (int i = 0; i < fanChoices.length; i++) {
+            final String fKey = fanChoices[i][0];
+            TextView chip = makeCompactChip(fanChoices[i][1], v -> {
+                profDraftFanMode = fKey;
+                refreshProfileEditorUi();
+            });
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) flp.leftMargin = dp(4);
+            chip.setLayoutParams(flp);
+            chip.setGravity(Gravity.CENTER);
+            profFanChips.put(fKey, chip);
+            fanRow.addView(chip);
+        }
+        profEditorBox.addView(fanRow);
+
+        // Section 4: Inline Row — Temp & Power Cap Steppers
+        LinearLayout capRow = makeInlineConfigRow("上限");
+        TextView tLbl = new TextView(this);
+        tLbl.setText("控温");
+        tLbl.setTextColor(COL_MUTED);
+        tLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+        capRow.addView(tLbl);
+        capRow.addView(spaced(makeMiniStepButton("-", v -> {
+            profDraftMaxTempC = Models.clamp(profDraftMaxTempC - 2, 55, 94);
+            refreshProfileEditorUi();
+        }), 5));
+        profTempValTv = new TextView(this);
+        profTempValTv.setTextColor(COL_TEXT);
+        profTempValTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        profTempValTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        profTempValTv.setGravity(Gravity.CENTER);
+        profTempValTv.setLayoutParams(new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
+        capRow.addView(profTempValTv);
+        capRow.addView(makeMiniStepButton("+", v -> {
+            profDraftMaxTempC = Models.clamp(profDraftMaxTempC + 2, 55, 94);
+            refreshProfileEditorUi();
+        }));
+
+        TextView pLbl = new TextView(this);
+        pLbl.setText("功耗");
+        pLbl.setTextColor(COL_MUTED);
+        pLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+        capRow.addView(spaced(pLbl, 14));
+        capRow.addView(spaced(makeMiniStepButton("-", v -> {
+            double next = profDraftMaxPowerW <= 0.1 ? 25.0 : Math.max(0.0, Math.round((profDraftMaxPowerW - 1.0) * 2.0) / 2.0);
+            if (next < 5.0 && next > 0.0) next = 0.0;
+            profDraftMaxPowerW = next;
+            refreshProfileEditorUi();
+        }), 5));
+        profPowerValTv = new TextView(this);
+        profPowerValTv.setTextColor(COL_TEXT);
+        profPowerValTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        profPowerValTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        profPowerValTv.setGravity(Gravity.CENTER);
+        profPowerValTv.setLayoutParams(new LinearLayout.LayoutParams(dp(50), ViewGroup.LayoutParams.WRAP_CONTENT));
+        profPowerValTv.setOnClickListener(v -> {
+            profDraftMaxPowerW = (profDraftMaxPowerW <= 0.1) ? UiLabels.defaultPowerForPreset(profDraftPreset) : 0.0;
+            if (profDraftMaxPowerW <= 0.1 && "max".equals(profDraftPreset)) profDraftMaxPowerW = 20.0;
+            refreshProfileEditorUi();
+        });
+        capRow.addView(profPowerValTv);
+        capRow.addView(makeMiniStepButton("+", v -> {
+            double next = profDraftMaxPowerW <= 0.1 ? 8.0 : Math.min(25.0, Math.round((profDraftMaxPowerW + 1.0) * 2.0) / 2.0);
+            profDraftMaxPowerW = next;
+            refreshProfileEditorUi();
+        }));
+        profEditorBox.addView(capRow);
+
+        View edSpacer = new View(this);
+        edSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1f));
+        profEditorBox.addView(edSpacer);
+
+        // Live Draft Summary Strip
+        profDraftSummaryTv = new TextView(this);
+        profDraftSummaryTv.setTextColor(COL_MUTED);
+        profDraftSummaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.6f);
+        profDraftSummaryTv.setSingleLine(true);
+        profDraftSummaryTv.setEllipsize(TextUtils.TruncateAt.END);
+        profDraftSummaryTv.setPadding(dp(9), dp(5), dp(9), dp(5));
+        GradientDrawable sumBg = new GradientDrawable();
+        sumBg.setColor(COL_SUBCARD);
+        sumBg.setCornerRadius(dp(8));
+        sumBg.setStroke(dp(1), COL_BORDER);
+        profDraftSummaryTv.setBackground(sumBg);
+        profEditorBox.addView(profDraftSummaryTv);
+
+        // Bottom CTA Buttons
+        LinearLayout ctaRow = new LinearLayout(this);
+        ctaRow.setOrientation(LinearLayout.HORIZONTAL);
+        ctaRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ctaLp.topMargin = dp(7);
+        ctaRow.setLayoutParams(ctaLp);
+
+        TextView btnTryNow = makeSoftButton("保存并立即试运行", v -> commitSelectedGameProfile(true));
+        btnTryNow.setGravity(Gravity.CENTER);
+        btnTryNow.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ctaRow.addView(btnTryNow);
+
+        TextView btnSaveOnly = makePrimaryButton("保存专属方案", v -> commitSelectedGameProfile(false));
+        btnSaveOnly.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f);
+        svLp.leftMargin = dp(8);
+        btnSaveOnly.setLayoutParams(svLp);
+        ctaRow.addView(btnSaveOnly);
+        profEditorBox.addView(ctaRow);
+
+        rightCard.addView(profEditorBox);
+        splitRoot.addView(leftCard);
+        splitRoot.addView(rightCard);
+
+        // Sub-page 3-2: Local Benchmark Sessions (Paged, 5 per page, with Delete action)
         LinearLayout sesCard = makeWhiteCard(18);
         sesCard.setPadding(dp(16), dp(12), dp(16), dp(12));
         sesCard.setLayoutParams(new FrameLayout.LayoutParams(
@@ -1534,13 +1838,39 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         sessionsPagerRow.setVisibility(View.GONE);
         sesCard.addView(sessionsPagerRow);
 
-        profSubPages.add(addCard);
+        profSubPages.add(splitRoot);
         profSubPages.add(sesCard);
-        subHost.addView(addCard);
+        subHost.addView(splitRoot);
         subHost.addView(sesCard);
         page.addView(subHost);
         selectProfilesSubTab(0);
         return page;
+    }
+
+    private LinearLayout makeInlineConfigRow(String label) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(7);
+        row.setLayoutParams(rlp);
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(COL_MUTED);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(tv);
+        return row;
+    }
+
+    private TextView makeCompactChip(String text, View.OnClickListener onClick) {
+        TextView tv = makePillButton(text, COL_CHIP_BG, COL_TEXT, COL_BORDER, onClick);
+        tv.setPadding(dp(8), dp(5), dp(8), dp(5));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+        tv.setSingleLine(true);
+        return tv;
     }
 
     private void selectProfilesSubTab(int idx) {
@@ -1551,142 +1881,289 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         }
     }
 
-    private void showAppPickerDialog() {
-        PackageManager pm = getPackageManager();
-        Intent launchIntent = new Intent(Intent.ACTION_MAIN, null);
-        launchIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> resolved = pm.queryIntentActivities(launchIntent, 0);
-
-        List<AppChoice> choices = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        String myPkg = getPackageName();
-        for (ResolveInfo ri : resolved) {
-            if (ri.activityInfo == null) continue;
-            String pkg = ri.activityInfo.packageName;
-            if (pkg == null || pkg.isEmpty() || myPkg.equals(pkg) || seen.contains(pkg)) continue;
-            seen.add(pkg);
-            CharSequence cs = ri.loadLabel(pm);
-            String label = (cs != null && cs.length() > 0) ? cs.toString().trim() : pkg;
-            appNameCache.put(pkg, label);
-            boolean isSystem = (ri.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-            choices.add(new AppChoice(label, pkg, !isSystem));
-        }
-
-        if (choices.isEmpty()) {
-            Toast.makeText(this, "未读取到已安装应用，可直接手动输入包名", Toast.LENGTH_SHORT).show();
+    private void loadInstalledAppsAsync(boolean force) {
+        if (appPickerLoading) return;
+        if (installedAppsLoaded && !force) {
+            renderProfilesPage();
             return;
         }
-        Collections.sort(choices);
+        appPickerLoading = true;
+        final String myPkg = getPackageName();
+        Thread scanThread = new Thread(() -> {
+            List<AppChoice> choices = new ArrayList<>();
+            Map<String, String> names = new HashMap<>();
+            Map<String, Drawable> icons = new HashMap<>();
+            try {
+                PackageManager pm = getPackageManager();
+                Intent launchIntent = new Intent(Intent.ACTION_MAIN, null);
+                launchIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> resolved = pm.queryIntentActivities(launchIntent, 0);
 
-        // Zero-scroll 2x4 paged grid dialog (8 apps per page)
-        final int pageSize = 8;
-        final int totalPages = Math.max(1, (choices.size() + pageSize - 1) / pageSize);
-        final int[] curPage = new int[] { 0 };
-
-        LinearLayout dlgRoot = new LinearLayout(this);
-        dlgRoot.setOrientation(LinearLayout.VERTICAL);
-        dlgRoot.setBackgroundColor(COL_SURFACE);
-        dlgRoot.setPadding(dp(16), dp(14), dp(16), dp(12));
-
-        LinearLayout gridBox = new LinearLayout(this);
-        gridBox.setOrientation(LinearLayout.VERTICAL);
-        dlgRoot.addView(gridBox);
-
-        LinearLayout navRow = new LinearLayout(this);
-        navRow.setOrientation(LinearLayout.HORIZONTAL);
-        navRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nlp.topMargin = dp(10);
-        navRow.setLayoutParams(nlp);
-
-        TextView pageInfo = new TextView(this);
-        pageInfo.setTextColor(COL_MUTED);
-        pageInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        pageInfo.setGravity(Gravity.CENTER);
-        pageInfo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final AlertDialog dlg = new AlertDialog.Builder(this)
-                .setTitle("选择要绑定方案的游戏 / 应用")
-                .setView(dlgRoot)
-                .create();
-
-        Runnable[] renderRef = new Runnable[1];
-        renderRef[0] = () -> {
-            gridBox.removeAllViews();
-            int start = curPage[0] * pageSize;
-            int end = Math.min(choices.size(), start + pageSize);
-            for (int r = 0; r < 4; r++) {
-                LinearLayout rowBox = new LinearLayout(this);
-                rowBox.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (r > 0) rlp.topMargin = dp(6);
-                rowBox.setLayoutParams(rlp);
-                for (int c = 0; c < 2; c++) {
-                    int idx = start + r * 2 + c;
-                    if (idx < end) {
-                        final AppChoice picked = choices.get(idx);
-                        LinearLayout cell = new LinearLayout(this);
-                        cell.setOrientation(LinearLayout.VERTICAL);
-                        cell.setPadding(dp(10), dp(7), dp(10), dp(7));
-                        cell.setFocusable(true);
-                        cell.setClickable(true);
-                        GradientDrawable cbg = new GradientDrawable();
-                        cbg.setColor(COL_SUBCARD);
-                        cbg.setCornerRadius(dp(10));
-                        cbg.setStroke(dp(1), COL_BORDER);
-                        cell.setBackground(cbg);
-                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                        if (c == 1) clp.leftMargin = dp(8);
-                        cell.setLayoutParams(clp);
-
-                        TextView t1 = new TextView(this);
-                        t1.setText(picked.label);
-                        t1.setTextColor(COL_TEXT);
-                        t1.setTypeface(Typeface.DEFAULT_BOLD);
-                        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                        t1.setSingleLine(true);
-                        cell.addView(t1);
-
-                        TextView t2 = new TextView(this);
-                        t2.setText(picked.pkg);
-                        t2.setTextColor(COL_MUTED);
-                        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-                        t2.setSingleLine(true);
-                        cell.addView(t2);
-
-                        cell.setOnClickListener(v -> {
-                            profileLabelEdit.setText(picked.label);
-                            profilePkgEdit.setText(picked.pkg);
-                            dlg.dismiss();
-                        });
-                        rowBox.addView(cell);
-                    } else {
-                        View empty = new View(this);
-                        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(1), 1f);
-                        if (c == 1) elp.leftMargin = dp(8);
-                        empty.setLayoutParams(elp);
-                        rowBox.addView(empty);
-                    }
+                Set<String> seen = new HashSet<>();
+                for (ResolveInfo ri : resolved) {
+                    if (ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg == null || pkg.isEmpty() || myPkg.equals(pkg) || seen.contains(pkg)) continue;
+                    seen.add(pkg);
+                    CharSequence cs = ri.loadLabel(pm);
+                    String label = (cs != null && cs.length() > 0) ? cs.toString().trim() : pkg;
+                    names.put(pkg, label);
+                    try {
+                        Drawable ic = ri.loadIcon(pm);
+                        if (ic != null) icons.put(pkg, ic);
+                    } catch (Throwable ignored) {}
+                    boolean isSystem = (ri.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    choices.add(new AppChoice(label, pkg, !isSystem));
                 }
-                gridBox.addView(rowBox);
+                Collections.sort(choices);
+            } catch (Throwable ignored) {}
+
+            runOnUiThread(() -> {
+                appPickerLoading = false;
+                if (!isStarted || isFinishing() || isDestroyed()) return;
+                appNameCache.putAll(names);
+                appIconCache.putAll(icons);
+                installedApps.clear();
+                installedApps.addAll(choices);
+                installedAppsLoaded = true;
+                if (profSelectedPkg.isEmpty()) {
+                    List<AppChoice> filtered = buildFilteredGameEntries();
+                    if (!filtered.isEmpty()) {
+                        selectProfileGame(filtered.get(0).pkg, filtered.get(0).label);
+                    }
+                } else {
+                    refreshProfileEditorHeaderIcon();
+                }
+                renderProfilesPage();
+            });
+        }, "PocketPerf-AppScan");
+        scanThread.setDaemon(true);
+        scanThread.start();
+    }
+
+    private void showManualPackageDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(8));
+
+        final EditText labelEt = makeLightInput("游戏名称（例如：原神）");
+        final EditText pkgEt = makeLightInput("应用包名（例如：com.miHoYo.Yuanshen）");
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+        lp2.topMargin = dp(8);
+        labelEt.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+        pkgEt.setLayoutParams(lp2);
+        box.addView(labelEt);
+        box.addView(pkgEt);
+
+        if (lastSample != null && !lastSample.fgPkg.isEmpty() && !getPackageName().equals(lastSample.fgPkg)) {
+            TextView fillFg = makeSoftButton("填入最近前台应用：" + resolveAppName(lastSample.fgPkg), v -> {
+                pkgEt.setText(lastSample.fgPkg);
+                labelEt.setText(resolveAppName(lastSample.fgPkg));
+            });
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = dp(8);
+            fillFg.setLayoutParams(flp);
+            box.addView(fillFg);
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("手动添加游戏 / 应用包名")
+                .setView(box)
+                .setPositiveButton("选中并配置", (d, w) -> {
+                    String pkg = pkgEt.getText().toString().trim();
+                    if (pkg.isEmpty()) {
+                        Toast.makeText(this, "请填写有效的应用包名", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String lbl = labelEt.getText().toString().trim();
+                    String finalLabel = lbl.isEmpty() ? resolveAppName(pkg) : lbl;
+                    selectProfileGame(pkg, finalLabel);
+                    renderProfilesPage();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private List<AppChoice> buildFilteredGameEntries() {
+        List<AppChoice> configured = new ArrayList<>();
+        List<AppChoice> userUnconfigured = new ArrayList<>();
+        List<AppChoice> sysUnconfigured = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+
+        // 1. Configured profiles first (always pinned at top!)
+        for (Models.AppProfile ap : cachedProfiles) {
+            if (ap.pkg == null || ap.pkg.isEmpty() || !seen.add(ap.pkg)) continue;
+            String lbl = (ap.label != null && !ap.label.isEmpty() && !ap.label.equals(ap.pkg))
+                    ? ap.label : resolveAppName(ap.pkg);
+            configured.add(new AppChoice(lbl, ap.pkg, true));
+        }
+        if (profFilterConfiguredOnly) {
+            return configured;
+        }
+        // 2. Installed apps (user games/apps first; fall back to system launcher apps only if no user apps)
+        for (AppChoice ac : installedApps) {
+            if (!seen.add(ac.pkg)) continue;
+            if (ac.userApp) userUnconfigured.add(ac);
+            else sysUnconfigured.add(ac);
+        }
+        List<AppChoice> out = new ArrayList<>(configured);
+        out.addAll(userUnconfigured);
+        if (userUnconfigured.isEmpty()) {
+            out.addAll(sysUnconfigured);
+        }
+        return out;
+    }
+
+    private void selectProfileGame(String pkg, String label) {
+        profSelectedPkg = pkg != null ? pkg.trim() : "";
+        profSelectedLabel = (label != null && !label.trim().isEmpty()) ? label.trim() : resolveAppName(profSelectedPkg);
+
+        Models.AppProfile existing = profileByPkg.get(profSelectedPkg);
+        if (existing != null) {
+            profDraftPreset = (existing.preset != null && !existing.preset.isEmpty()) ? existing.preset : "custom";
+            profDraftTargetFps = existing.autoTdp.enabled ? existing.autoTdp.targetFps : 0;
+            if (existing.fan == null || existing.fan.mode == null || "inherit".equalsIgnoreCase(existing.fan.mode)) {
+                profDraftFanMode = "inherit";
+            } else {
+                String det = UiLabels.detectFanPreset(existing.fan.mode, existing.fan.curve);
+                profDraftFanMode = ("quiet".equals(det) || "balanced".equals(det)
+                        || "performance".equals(det) || "auto".equals(det)) ? det : "inherit";
             }
-            pageInfo.setText("第 " + (curPage[0] + 1) + " / " + totalPages + " 页（共 " + choices.size() + " 个）");
-        };
+            if (existing.thermalControl != null) {
+                profDraftMaxTempC = existing.thermalControl.cruiseSocTempC;
+                profDraftMaxPowerW = existing.thermalControl.cruiseMaxPowerW;
+            } else if (existing.autoTdp != null && existing.autoTdp.maxTempC >= 55) {
+                profDraftMaxTempC = existing.autoTdp.maxTempC;
+                profDraftMaxPowerW = existing.autoTdp.maxPowerW;
+            } else {
+                profDraftMaxTempC = UiLabels.defaultTempForPreset(profDraftPreset);
+                profDraftMaxPowerW = UiLabels.defaultPowerForPreset(profDraftPreset);
+            }
+        } else {
+            profDraftPreset = "sweetspot";
+            profDraftTargetFps = 0;
+            profDraftFanMode = "inherit";
+            profDraftMaxTempC = UiLabels.defaultTempForPreset(profDraftPreset);
+            profDraftMaxPowerW = UiLabels.defaultPowerForPreset(profDraftPreset);
+        }
+        refreshProfileEditorUi();
+    }
 
-        navRow.addView(makeSoftButton("‹ 上一页", v -> {
-            if (curPage[0] > 0) { curPage[0]--; renderRef[0].run(); }
-        }));
-        navRow.addView(pageInfo);
-        navRow.addView(makeSoftButton("下一页 ›", v -> {
-            if (curPage[0] + 1 < totalPages) { curPage[0]++; renderRef[0].run(); }
-        }));
-        navRow.addView(spaced(makeSoftButton("取消", v -> dlg.dismiss()), 10));
-        dlgRoot.addView(navRow);
+    private void refreshProfileEditorHeaderIcon() {
+        if (profSelIconIv == null || profSelectedPkg.isEmpty()) return;
+        Drawable d = appIconCache.get(profSelectedPkg);
+        if (d == null) {
+            try {
+                d = getPackageManager().getApplicationIcon(profSelectedPkg);
+                if (d != null) appIconCache.put(profSelectedPkg, d);
+            } catch (Throwable ignored) {}
+        }
+        if (d != null) {
+            profSelIconIv.setImageDrawable(d);
+            profSelIconIv.setBackground(null);
+        } else {
+            profSelIconIv.setImageDrawable(null);
+            GradientDrawable ph = new GradientDrawable();
+            ph.setColor(COL_BLUE_SOFT);
+            ph.setCornerRadius(dp(9));
+            profSelIconIv.setBackground(ph);
+        }
+    }
 
-        renderRef[0].run();
-        dlg.show();
+    private void refreshProfileEditorUi() {
+        if (profEditorBox == null || profEmptyBox == null) return;
+        boolean hasSel = !profSelectedPkg.isEmpty();
+        profEmptyBox.setVisibility(hasSel ? View.GONE : View.VISIBLE);
+        profEditorBox.setVisibility(hasSel ? View.VISIBLE : View.GONE);
+        if (!hasSel) return;
+
+        boolean isSaved = profileByPkg.containsKey(profSelectedPkg);
+        refreshProfileEditorHeaderIcon();
+        profSelTitleTv.setText(profSelectedLabel);
+        profSelPkgTv.setText(profSelectedPkg);
+        profSelBadgeTv.setText(isSaved ? "已专属配置" : "跟随全局");
+        setPillStyle(profSelBadgeTv, isSaved ? COL_GREEN_SOFT : COL_CHIP_BG,
+                isSaved ? COL_GREEN : COL_MUTED, isSaved ? 0xFFBBF7D0 : COL_BORDER);
+        profDeleteBtn.setVisibility(isSaved ? View.VISIBLE : View.GONE);
+
+        for (Map.Entry<String, TextView> e : profPresetChips.entrySet()) {
+            boolean active = e.getKey().equalsIgnoreCase(profDraftPreset);
+            TextView tv = e.getValue();
+            if (active) {
+                int bg = "max".equals(e.getKey()) ? COL_RED : COL_BLUE;
+                tv.setTextColor(0xFFFFFFFF);
+                setFocusablePillStyle(tv, bg, bg);
+            } else {
+                tv.setTextColor(COL_TEXT);
+                setFocusablePillStyle(tv, COL_CHIP_BG, COL_BORDER);
+            }
+        }
+        for (TextView tv : profFpsChips) {
+            styleToggleChip(tv, Integer.valueOf(profDraftTargetFps).equals(tv.getTag()));
+        }
+        for (Map.Entry<String, TextView> e : profFanChips.entrySet()) {
+            styleToggleChip(e.getValue(), e.getKey().equalsIgnoreCase(profDraftFanMode));
+        }
+
+        profTempValTv.setText(profDraftMaxTempC + "°C");
+        profPowerValTv.setText(formatCruiseWatts(profDraftMaxPowerW));
+
+        String fanTxt;
+        if ("quiet".equals(profDraftFanMode)) fanTxt = "安静风扇";
+        else if ("balanced".equals(profDraftFanMode)) fanTxt = "均衡风扇";
+        else if ("performance".equals(profDraftFanMode)) fanTxt = "强力风扇";
+        else if ("auto".equals(profDraftFanMode)) fanTxt = "原厂风扇";
+        else fanTxt = "风扇随模式";
+        String fpsTxt = profDraftTargetFps > 0 ? ("智能稳帧 " + profDraftTargetFps + "帧") : "关闭稳帧";
+        profDraftSummaryTv.setText("切入后自动生效：" + UiLabels.formatPresetTitle(profDraftPreset)
+                + " · " + fpsTxt + " · " + fanTxt
+                + " · " + profDraftMaxTempC + "°C / " + formatCruiseWatts(profDraftMaxPowerW));
+    }
+
+    private void commitSelectedGameProfile(boolean applyNow) {
+        if (profSelectedPkg.isEmpty()) return;
+        Models.AppProfile ap = new Models.AppProfile();
+        ap.pkg = profSelectedPkg;
+        ap.label = profSelectedLabel;
+        ap.preset = profDraftPreset;
+
+        Models.FanConfig fc = new Models.FanConfig();
+        fc.maxPct = currentFanMaxPct;
+        if ("quiet".equals(profDraftFanMode)) {
+            fc.mode = "curve";
+            fc.curve = Models.FanConfig.defaultQuietCurve();
+        } else if ("balanced".equals(profDraftFanMode)) {
+            fc.mode = "curve";
+            fc.curve = Models.FanConfig.defaultBalancedCurve();
+        } else if ("performance".equals(profDraftFanMode)) {
+            fc.mode = "curve";
+            fc.curve = Models.FanConfig.defaultPerformanceCurve();
+        } else if ("auto".equals(profDraftFanMode)) {
+            fc.mode = "auto";
+        } else {
+            fc.mode = "inherit";
+        }
+        ap.fan = fc;
+
+        Models.AutoTdpConfig ac = new Models.AutoTdpConfig();
+        ac.enabled = profDraftTargetFps > 0;
+        ac.targetFps = profDraftTargetFps > 0 ? profDraftTargetFps : 60;
+        ac.aggressiveness = "balanced";
+        ac.maxTempC = profDraftMaxTempC;
+        ac.maxPowerW = profDraftMaxPowerW;
+        ap.autoTdp = ac;
+
+        Models.ThermalControlConfig tc = new Models.ThermalControlConfig();
+        tc.cruiseSocTempC = profDraftMaxTempC;
+        tc.cruiseMaxPowerW = profDraftMaxPowerW;
+        ap.thermalControl = tc;
+
+        client.saveProfile(ap, applyNow);
+        Toast.makeText(this, applyNow
+                ? ("已保存并试运行「" + profSelectedLabel + "」方案")
+                : ("已为「" + profSelectedLabel + "」保存专属方案（切入游戏自动生效）"), Toast.LENGTH_SHORT).show();
     }
 
     private String resolveAppName(String pkg) {
@@ -2434,65 +2911,159 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
 
     private void renderProfilesList(List<Object> raw) {
         cachedProfiles.clear();
+        profileByPkg.clear();
         if (raw != null) {
             for (Object o : raw) {
                 if (o instanceof Map) {
                     @SuppressWarnings("unchecked")
                     Models.AppProfile ap = Models.AppProfile.fromMap((Map<String, Object>) o);
                     cachedProfiles.add(ap);
+                    if (ap.pkg != null && !ap.pkg.isEmpty()) {
+                        profileByPkg.put(ap.pkg, ap);
+                    }
                 }
             }
+        }
+        if (!profSelectedPkg.isEmpty()) {
+            selectProfileGame(profSelectedPkg, profSelectedLabel);
         }
         renderProfilesPage();
     }
 
     private void renderProfilesPage() {
-        profilesListBox.removeAllViews();
-        if (cachedProfiles.isEmpty()) {
+        if (profGridBox == null) return;
+        profFilterBtnConfigured.setText("已配置 (" + cachedProfiles.size() + ")");
+        styleToggleChip(profFilterBtnAll, !profFilterConfiguredOnly);
+        styleToggleChip(profFilterBtnConfigured, profFilterConfiguredOnly);
+
+        profGridBox.removeAllViews();
+        List<AppChoice> items = buildFilteredGameEntries();
+        if (items.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("还没有保存任何游戏方案。先选好模式，再点上方「选择游戏」保存即可。");
+            empty.setText(profFilterConfiguredOnly
+                    ? "还没有专属游戏方案。切换到「全部游戏」点选任意游戏即可配置。"
+                    : (installedAppsLoaded ? "未检测到已安装游戏，可点右上角「+ 手填」添加。" : "正在读取掌机已安装游戏..."));
             empty.setTextColor(COL_MUTED);
-            empty.setPadding(0, dp(12), 0, 0);
-            profilesListBox.addView(empty);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            empty.setGravity(Gravity.CENTER);
+            empty.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            profGridBox.addView(empty);
             profilesPagerRow.setVisibility(View.GONE);
             return;
         }
-        int totalPages = Math.max(1, (cachedProfiles.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
+
+        int totalPages = Math.max(1, (items.size() + PROFILES_PER_PAGE - 1) / PROFILES_PER_PAGE);
         profilesPageIdx = Models.clamp(profilesPageIdx, 0, totalPages - 1);
         int start = profilesPageIdx * PROFILES_PER_PAGE;
-        int end = Math.min(cachedProfiles.size(), start + PROFILES_PER_PAGE);
-        for (int i = start; i < end; i++) {
-            final Models.AppProfile ap = cachedProfiles.get(i);
-            LinearLayout r = new LinearLayout(this);
-            r.setOrientation(LinearLayout.HORIZONTAL);
-            r.setGravity(Gravity.CENTER_VERTICAL);
-            r.setPadding(dp(10), dp(7), dp(10), dp(7));
-            GradientDrawable rbg = new GradientDrawable();
-            rbg.setColor(COL_SUBCARD);
-            rbg.setCornerRadius(dp(10));
-            rbg.setStroke(dp(1), COL_BORDER);
-            r.setBackground(rbg);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(6);
-            r.setLayoutParams(rlp);
+        int end = Math.min(items.size(), start + PROFILES_PER_PAGE);
 
-            String displayTitle = (ap.label != null && !ap.label.isEmpty() && !ap.label.equals(ap.pkg))
-                    ? ap.label
-                    : resolveAppName(ap.pkg);
-            TextView tv = new TextView(this);
-            tv.setText(displayTitle + "  ·  "
-                    + (ap.autoTdp.enabled ? ("智能稳帧 " + ap.autoTdp.targetFps + "帧") : "固定性能方案")
-                    + " · 风扇:" + UiLabels.formatFanMode(ap.fan.mode, ap.fan.curve));
-            tv.setTextColor(COL_TEXT);
-            tv.setSingleLine(true);
-            tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            r.addView(tv);
-            r.addView(makeSmallPillBtn("删除", COL_RED_SOFT, COL_RED, COL_RED_BORDER, v -> client.deleteProfile(ap.pkg)));
-            profilesListBox.addView(r);
+        for (int r = 0; r < 3; r++) {
+            LinearLayout rowBox = new LinearLayout(this);
+            rowBox.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            if (r > 0) rlp.topMargin = dp(6);
+            rowBox.setLayoutParams(rlp);
+
+            for (int c = 0; c < 2; c++) {
+                int idx = start + r * 2 + c;
+                if (idx < end) {
+                    final AppChoice item = items.get(idx);
+                    final Models.AppProfile saved = profileByPkg.get(item.pkg);
+                    final boolean selected = item.pkg.equals(profSelectedPkg);
+
+                    LinearLayout tile = new LinearLayout(this);
+                    tile.setOrientation(LinearLayout.HORIZONTAL);
+                    tile.setGravity(Gravity.CENTER_VERTICAL);
+                    tile.setPadding(dp(8), dp(6), dp(8), dp(6));
+                    tile.setFocusable(true);
+                    tile.setClickable(true);
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (c == 1) tlp.leftMargin = dp(6);
+                    tile.setLayoutParams(tlp);
+
+                    int bg = selected ? COL_BLUE_SOFT : COL_SUBCARD;
+                    int border = selected ? COL_BLUE : (saved != null ? COL_BLUE_BORDER : COL_BORDER);
+                    GradientDrawable normal = new GradientDrawable();
+                    normal.setColor(bg);
+                    normal.setCornerRadius(dp(12));
+                    normal.setStroke(dp(selected ? 2 : 1), border);
+                    GradientDrawable focused = new GradientDrawable();
+                    focused.setColor(COL_BLUE_SOFT);
+                    focused.setCornerRadius(dp(12));
+                    focused.setStroke(dp(2), COL_BLUE);
+                    StateListDrawable sld = new StateListDrawable();
+                    sld.addState(new int[] { android.R.attr.state_focused }, focused);
+                    sld.addState(new int[] {}, normal);
+                    tile.setBackground(sld);
+
+                    ImageView iv = new ImageView(this);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(30), dp(30));
+                    ilp.rightMargin = dp(7);
+                    iv.setLayoutParams(ilp);
+                    Drawable ic = appIconCache.get(item.pkg);
+                    if (ic != null) {
+                        iv.setImageDrawable(ic);
+                    } else {
+                        GradientDrawable ph = new GradientDrawable();
+                        ph.setColor(saved != null ? COL_BLUE_SOFT : COL_CHIP_BG);
+                        ph.setCornerRadius(dp(8));
+                        iv.setBackground(ph);
+                    }
+                    tile.addView(iv);
+
+                    LinearLayout txtCol = new LinearLayout(this);
+                    txtCol.setOrientation(LinearLayout.VERTICAL);
+                    txtCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    TextView nameTv = new TextView(this);
+                    nameTv.setText(item.label);
+                    nameTv.setTextColor(COL_TEXT);
+                    nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.6f);
+                    nameTv.setSingleLine(true);
+                    nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                    txtCol.addView(nameTv);
+
+                    TextView tagTv = new TextView(this);
+                    tagTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f);
+                    tagTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    tagTv.setSingleLine(true);
+                    tagTv.setEllipsize(TextUtils.TruncateAt.END);
+                    if (saved != null) {
+                        String pShort = UiLabels.formatPresetShort(saved.preset);
+                        String extra = saved.autoTdp.enabled ? (" · " + saved.autoTdp.targetFps + "帧") : "";
+                        tagTv.setText("● " + pShort + extra);
+                        tagTv.setTextColor("max".equalsIgnoreCase(saved.preset) ? COL_RED : COL_BLUE);
+                    } else {
+                        tagTv.setText("跟随全局");
+                        tagTv.setTextColor(COL_MUTED);
+                    }
+                    txtCol.addView(tagTv);
+                    tile.addView(txtCol);
+
+                    tile.setOnClickListener(v -> {
+                        selectProfileGame(item.pkg, item.label);
+                        renderProfilesPage();
+                    });
+                    rowBox.addView(tile);
+                } else {
+                    View emptySlot = new View(this);
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (c == 1) elp.leftMargin = dp(6);
+                    emptySlot.setLayoutParams(elp);
+                    rowBox.addView(emptySlot);
+                }
+            }
+            profGridBox.addView(rowBox);
         }
+
         profilesPagerRow.setVisibility(totalPages > 1 ? View.VISIBLE : View.GONE);
-        profilesPageInfoTv.setText("第 " + (profilesPageIdx + 1) + " / " + totalPages + " 页（共 " + cachedProfiles.size() + " 项）");
+        profilesPageInfoTv.setText("第 " + (profilesPageIdx + 1) + " / " + totalPages + " 页（共 " + items.size() + " 项）");
     }
 
     private void loadSessionsList() {
@@ -2528,25 +3099,34 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
         int start = sessionsPageIdx * SESSIONS_PER_PAGE;
         int end = Math.min(cachedSessions.size(), start + SESSIONS_PER_PAGE);
         for (int i = start; i < end; i++) {
-            Models.SessionSummary s = cachedSessions.get(i);
-            TextView tv = new TextView(this);
-            tv.setTypeface(Typeface.MONOSPACE);
-            tv.setTextColor(COL_TEXT);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            tv.setSingleLine(true);
-            tv.setPadding(dp(10), dp(7), dp(10), dp(7));
+            final Models.SessionSummary s = cachedSessions.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(6), dp(10), dp(6));
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(COL_SUBCARD);
-            bg.setCornerRadius(dp(9));
+            bg.setCornerRadius(dp(10));
             bg.setStroke(dp(1), COL_BORDER);
-            tv.setBackground(bg);
+            row.setBackground(bg);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = dp(6);
-            tv.setLayoutParams(lp);
-            tv.setText(String.format(Locale.US, "%s (%d秒)  ·  平均 %.1f帧  低帧 %.1f  ·  功耗 %.1fW  ·  最高 %.0f°C",
+            row.setLayoutParams(lp);
+
+            TextView tv = new TextView(this);
+            tv.setTypeface(Typeface.MONOSPACE);
+            tv.setTextColor(COL_TEXT);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            tv.setText(String.format(Locale.US, "%s (%ds)  ·  平均 %.1f帧  低帧 %.1f  ·  %.1fW  ·  %.0f°C",
                     s.label, s.durationSec, s.avgFps, s.fps1Low, s.avgPowerW, s.peakSocTempC));
-            sessionsListBox.addView(tv);
+            row.addView(tv);
+            row.addView(spaced(makeSmallPillBtn("删除", COL_RED_SOFT, COL_RED, COL_RED_BORDER, v ->
+                    client.deleteSession(s.id, r -> loadSessionsList())), 8));
+            sessionsListBox.addView(row);
         }
         sessionsPagerRow.setVisibility(totalPages > 1 ? View.VISIBLE : View.GONE);
         sessionsPageInfoTv.setText("第 " + (sessionsPageIdx + 1) + " / " + totalPages + " 页（共 " + cachedSessions.size() + " 条）");
@@ -2607,6 +3187,9 @@ public final class MainActivity extends Activity implements DaemonClient.Listene
             tile.setBackground(bg);
             navIcons.get(i).setTextColor(active ? COL_BLUE : COL_MUTED);
             navTexts.get(i).setTextColor(active ? COL_BLUE : COL_MUTED);
+        }
+        if (idx == 3 && !installedAppsLoaded) {
+            loadInstalledAppsAsync(false);
         }
     }
 

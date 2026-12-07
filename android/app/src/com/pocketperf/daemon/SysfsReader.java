@@ -904,24 +904,44 @@ public final class SysfsReader {
         return out.isEmpty() ? def : out;
     }
 
+    private static final java.util.concurrent.ExecutorService EXEC_READER =
+            java.util.concurrent.Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "PocketPerf-ExecRead");
+                t.setDaemon(true);
+                return t;
+            });
+
     public static String execQuick(String shCmd, long timeoutMs) {
         Process p = null;
+        java.util.concurrent.Future<String> outFuture = null;
         try {
             p = new ProcessBuilder("/system/bin/sh", "-c", shCmd)
                     .redirectErrorStream(true)
                     .start();
             try { p.getOutputStream().close(); } catch (Exception ignored) {}
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(line);
+            final Process proc = p;
+            outFuture = EXEC_READER.submit(() -> {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(line);
+                    }
+                } catch (Exception ignored) {
                 }
+                return sb.toString();
+            });
+            boolean finished = p.waitFor(Math.max(50L, timeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                outFuture.cancel(true);
+                return "";
             }
-            p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-            return sb.toString();
+            return outFuture.get(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Exception ignored) {
+            if (outFuture != null) outFuture.cancel(true);
             return "";
         } finally {
             if (p != null) {

@@ -27,6 +27,8 @@ import java.util.Map;
  */
 public final class SessionRecorder {
 
+    public static final int MAX_RECORD_SAMPLES = 14_400; // ~2 hours at 500ms sampling to prevent OOM in app_process
+
     private final File sessionsDir;
 
     private boolean recording = false;
@@ -86,18 +88,31 @@ public final class SessionRecorder {
     }
 
     public synchronized void onSample(Models.TelemetrySample sample) {
-        if (!recording || activeWriter == null) return;
+        onSample(sample, null);
+    }
+
+    /**
+     * Appends one telemetry sample to disk & summary buffer.
+     * Returns true if the recording hit MAX_RECORD_SAMPLES and auto-stopped cleanly.
+     */
+    public synchronized boolean onSample(Models.TelemetrySample sample, String preSerializedJson) {
+        if (!recording || activeWriter == null) return false;
         if (currentPkg.isEmpty() && sample.fgPkg != null && !sample.fgPkg.isEmpty()) {
             currentPkg = sample.fgPkg;
         }
         activeSamples.add(sample);
         try {
-            activeWriter.write(JsonUtil.stringify(sample.toMap()));
+            activeWriter.write(preSerializedJson != null ? preSerializedJson : JsonUtil.stringify(sample.toMap()));
             activeWriter.newLine();
             if (activeSamples.size() % 10 == 0) {
                 activeWriter.flush();
             }
         } catch (Exception ignored) {}
+        if (activeSamples.size() >= MAX_RECORD_SAMPLES) {
+            stop();
+            return true;
+        }
+        return false;
     }
 
     public synchronized Models.SessionSummary stop() {
@@ -238,7 +253,7 @@ public final class SessionRecorder {
         List<Object> samples = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(df), StandardCharsets.UTF_8))) {
             String line;
-            while ((line = br.readLine()) != null) {
+            while ((line = br.readLine()) != null && samples.size() < MAX_RECORD_SAMPLES) {
                 line = line.trim();
                 if (line.isEmpty()) continue;
                 try {

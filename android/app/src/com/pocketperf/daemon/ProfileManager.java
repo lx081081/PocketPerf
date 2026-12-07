@@ -25,10 +25,12 @@ public final class ProfileManager {
 
     private String activeProfilePkg = "";
     private String savedGlobalPreset = "custom";
+    private String savedGlobalSchedProfile = "";
     private List<Models.CpuClusterTarget> savedGlobalCpus = null;
     private Models.GpuTarget savedGlobalGpu = null;
     private Models.FanConfig savedGlobalFan = null;
     private Models.AutoTdpConfig savedGlobalAutoTdp = null;
+    private Models.ThermalControlConfig savedGlobalThermal = null;
 
     public ProfileManager(File dataDir) {
         if (!dataDir.exists()) dataDir.mkdirs();
@@ -52,6 +54,11 @@ public final class ProfileManager {
         }
         profiles.put(profile.pkg, profile);
         persist();
+    }
+
+    public synchronized Models.AppProfile getProfile(String pkg) {
+        if (pkg == null) return null;
+        return profiles.get(pkg.trim());
     }
 
     public synchronized boolean deleteProfile(String pkg) {
@@ -82,17 +89,20 @@ public final class ProfileManager {
                 captureGlobalSnapshot(tuning);
             }
             activeProfilePkg = fgPkg;
-            tuning.applyProfileSnapshot(match.cpuTargets, match.gpuTarget, match.fan, match.autoTdp);
+            tuning.applyAppProfile(match);
             return true;
         } else if (!activeProfilePkg.isEmpty()) {
             activeProfilePkg = "";
             if (savedGlobalCpus != null) {
-                tuning.applyProfileSnapshot(savedGlobalCpus, savedGlobalGpu, savedGlobalFan, savedGlobalAutoTdp, savedGlobalPreset);
+                tuning.applyProfileSnapshot(savedGlobalCpus, savedGlobalGpu, savedGlobalFan,
+                        savedGlobalAutoTdp, savedGlobalThermal, savedGlobalSchedProfile, savedGlobalPreset);
                 savedGlobalPreset = "custom";
+                savedGlobalSchedProfile = "";
                 savedGlobalCpus = null;
                 savedGlobalGpu = null;
                 savedGlobalFan = null;
                 savedGlobalAutoTdp = null;
+                savedGlobalThermal = null;
                 return true;
             }
         }
@@ -101,6 +111,7 @@ public final class ProfileManager {
 
     public synchronized void captureGlobalSnapshot(TuningController tuning) {
         savedGlobalPreset = tuning.getActivePreset();
+        savedGlobalSchedProfile = tuning.getSchedProfile();
         savedGlobalCpus = new ArrayList<>();
         for (Models.CpuClusterTarget t : tuning.getCpuTargets()) {
             savedGlobalCpus.add(t.copy());
@@ -108,6 +119,7 @@ public final class ProfileManager {
         savedGlobalGpu = tuning.getGpuTarget().copy();
         savedGlobalFan = tuning.getFanConfig().copy();
         savedGlobalAutoTdp = tuning.getAutoTdpConfig().copy();
+        savedGlobalThermal = tuning.getThermalControl().copy();
     }
 
     public static List<Map<String, Object>> listInstalledPackages() {

@@ -2,6 +2,7 @@
 import com.pocketperf.daemon.AutoTdpEngine;
 import com.pocketperf.daemon.DaemonMain;
 import com.pocketperf.daemon.FpsCollector;
+import com.pocketperf.daemon.ProfileManager;
 import com.pocketperf.daemon.SessionRecorder;
 import com.pocketperf.daemon.SysfsReader;
 import com.pocketperf.daemon.TuningController;
@@ -53,6 +54,8 @@ public final class PocketPerfCoreTest {
         testGuardRaceAndPresetIsolation();
         testSessionSummary();
         testPinAuthSecurity();
+        testOutboundQueueBackpressure();
+        testAppProfilePresetAndRestore();
         System.out.println("PocketPerfCoreTest: ALL " + passed + " assertions PASSED.");
     }
 
@@ -197,6 +200,17 @@ public final class PocketPerfCoreTest {
         assertEquals("SurfaceView[org.yuzu.yuzu_emu/org.yuzu.yuzu_emu.activities.EmulationActivity](BLAST)#88",
                 FpsCollector.pickBestLayerFromList(legacyList, "org.yuzu.yuzu_emu"),
                 "legacy bare layer format");
+
+        // Android 16 Vulkan NativeActivity (e.g. 3DMark): must pick BufferStateLayer (#1033) matching active activity,
+        // NOT WindowState container (#1032), animation-leash, or background BenchmarkLauncherActivity (#1023)!
+        String dmList =
+                "RequestedLayerState{Surface(name=ActivityRecord{12515887 u0 com.futuremark.dmandroid.application/.attan.AttanVulkanNativeActivity)/@0xb029840 - animation-leash of predict_back#949 z=3}\n"
+                + "RequestedLayerState{com.futuremark.dmandroid.application/com.futuremark.dmandroid.application.attan.AttanVulkanNativeActivity#1033 parentId=1032}\n"
+                + "RequestedLayerState{85f382 com.futuremark.dmandroid.application/com.futuremark.dmandroid.application.attan.AttanVulkanNativeActivity#1032 parentId=1031}\n"
+                + "RequestedLayerState{8d69e5e com.futuremark.dmandroid.application/com.futuremark.dmandroid.application.BenchmarkLauncherActivity#1023 parentId=1022}\n";
+        assertEquals("com.futuremark.dmandroid.application/com.futuremark.dmandroid.application.attan.AttanVulkanNativeActivity#1033",
+                FpsCollector.pickBestLayerFromList(dmList, "com.futuremark.dmandroid.application", "AttanVulkanNativeActivity"),
+                "must pick Vulkan NativeActivity BufferStateLayer over launcher and animation leash");
     }
 
     private static void testFpsOnePercentLowAndJank() {
@@ -378,6 +392,79 @@ public final class PocketPerfCoreTest {
         assertEquals(1, m3[0], "moving scene trims lightly-loaded 6-core C0 first");
         assertEquals(0, m3[1], "moving scene protects busy 78% Prime C1 at 3513MHz");
         assertEquals(0, m3[2], "GPU 1050MHz untouched");
+
+        // 12. Regression (3DMark Wild Life Stress Test GPU-bound hotspot):
+        //     GPU is 99% full-load at 1100MHz and 92.0C (> maxCpuT 84C + 4.5C and > 89C + 2C),
+        //     while CPU has spare trim headroom (C0 2918MHz @ 30%, C1 3513MHz @ 35%).
+        //     Cruise MUST trim waste CPU heat FIRST instead of short-circuiting and slashing bottleneck GPU!
+        int[] m4 = TuningController.computeMarginalCruiseStep(
+                91.5, 92.0, 99.0, 1100.0, 1100.0, 19.8, 89, 19.0,
+                new double[] { 83.0, 84.0 }, new double[] { 30.0, 35.0 },
+                new double[] { 2918.4, 3513.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 0, 0 }, new int[] { 4, 6 }, 0, 4, false);
+        assertEquals(1, m4[0], "Wild Life GPU hotspot must trim waste C0 before cutting 99% GPU");
+        assertEquals(0, m4[1], "only one cluster trimmed per tick");
+        assertEquals(0, m4[2], "99% full-load GPU 1100MHz protected while CPU headroom exists");
+        assertEquals(1, m4[3], "action=trimming_cpu");
+
+        // 13. Critical GPU thermal emergency (>= targetSocC + 4.5C approaching 95C safety trip):
+        //     MUST trim GPU immediately even at 99% load so hardware safety cutoff does not fire!
+        int[] m5 = TuningController.computeMarginalCruiseStep(
+                93.8, 94.0, 99.0, 1100.0, 1100.0, 19.8, 89, 19.0,
+                new double[] { 84.0, 85.0 }, new double[] { 30.0, 35.0 },
+                new double[] { 2918.4, 3513.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 0, 0 }, new int[] { 4, 6 }, 0, 4, false);
+        assertEquals(0, m5[0], "C0 untouched during critical GPU emergency");
+        assertEquals(1, m5[2], "critical 94C GPU trims immediately to avoid 95C safety trip");
+        assertEquals(2, m5[3], "action=trimming_gpu");
+
+        // 14. CPU-bottlenecked scene (GPU < 92% load, C1 92% loaded at 2649.6MHz Vmin knee, CPU_T=82C < 92C):
+        //     Cruise MUST protect saturated C1 at 2649MHz and step GPU down instead of choking CPU!
+        int[] m6 = TuningController.computeMarginalCruiseStep(
+                93.2, 93.2, 82.0, 1100.0, 1100.0, 19.8, 92, 19.5,
+                new double[] { 81.0, 82.0 }, new double[] { 72.0, 92.0 },
+                new double[] { 1996.8, 2649.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 4, 4 }, new int[] { 4, 6 }, 0, 4, false);
+        assertEquals(4, m6[0], "C0 stays at floor");
+        assertEquals(4, m6[1], "CPU-bound saturated 92% Prime C1 protected at 2649MHz Vmin knee");
+        assertEquals(1, m6[2], "non-saturated GPU steps down instead of starving CPU-bound C1");
+        assertEquals(2, m6[3], "action=trimming_gpu");
+
+        // 14b. Pure GPU-bound workload (Wild Life 99% GPU load, C0 at floor, C1 at 2649.6MHz):
+        //      Because GPU is 99% bottlenecked, trimming C1 2649->2438->2246 frees ~0.7W/1.6C for higher GPU clocks!
+        int[] m6gpu = TuningController.computeMarginalCruiseStep(
+                93.2, 93.2, 99.0, 967.0, 1100.0, 16.5, 92, 19.5,
+                new double[] { 81.0, 85.0 }, new double[] { 72.0, 92.0 },
+                new double[] { 1996.8, 2649.6 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 4, 4 }, new int[] { 4, 6 }, 2, 4, false);
+        assertEquals(5, m6gpu[1], "99% GPU-bound workload trims C1 below 2649MHz to feed thermal budget to GPU");
+        assertEquals(2, m6gpu[2], "99% GPU 967MHz protected while C1 still has trim steps");
+        assertEquals(1, m6gpu[3], "action=trimming_cpu");
+
+        // 15. Starved Prime C1 recovery in CPU-bound scene (GPU < 92%): recovers C1 toward 2649MHz first;
+        //     in 99% GPU-bound scene, restores GPU FIRST!
+        int[] m7 = TuningController.computeMarginalCruiseStep(
+                89.0, 89.0, 80.0, 900.0, 1100.0, 15.2, 92, 19.5,
+                new double[] { 82.0, 83.0 }, new double[] { 70.0, 88.0 },
+                new double[] { 1996.8, 2246.4 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 4, 6 }, new int[] { 4, 6 }, 2, 4, true);
+        assertEquals(5, m7[1], "CPU-bound starved 88% Prime C1 recovers 1 step toward 2649MHz first");
+        assertEquals(2, m7[2], "non-bottleneck GPU waits while starved C1 climbs back to Vmin");
+        assertEquals(3, m7[3], "action=recovering");
+
+        int[] m7gpu = TuningController.computeMarginalCruiseStep(
+                89.0, 89.0, 99.0, 900.0, 1100.0, 15.2, 92, 19.5,
+                new double[] { 82.0, 83.0 }, new double[] { 70.0, 88.0 },
+                new double[] { 1996.8, 2246.4 }, new double[] { 3532.8, 4320.0 },
+                new int[] { 6, 2 }, new int[] { 4, 6 }, new int[] { 4, 6 }, 2, 4, true);
+        assertEquals(6, m7gpu[1], "99% GPU-bound keeps C1 trimmed while restoring GPU first");
+        assertEquals(1, m7gpu[2], "99% GPU recovers 900->967MHz first");
+        assertEquals(3, m7gpu[3], "action=recovering");
+
+        // 16. Anti-double-trim GPU settling cooldown: defers repeat GPU drop unless emergency (>= target + 4.5C)
+        assertTrue(TuningController.shouldDeferRepeatGpuTrim(2, 93.5, 92), "defer repeat GPU drop during 2s thermal settle");
+        assertTrue(!TuningController.shouldDeferRepeatGpuTrim(2, 96.6, 92), "never defer GPU drop during emergency >= target+4.5C");
+        assertTrue(!TuningController.shouldDeferRepeatGpuTrim(0, 93.5, 92), "allow GPU drop once cooldown expires");
     }
 
     private static void testGuardRaceAndPresetIsolation() {
@@ -394,6 +481,13 @@ public final class PocketPerfCoreTest {
         // 4. Before any target change (lastChangeNs == 0), guard runs normally
         assertTrue(!TuningController.shouldSkipGuardForRecentChange(1000L, 0L, 2000L, graceNs),
                 "initial state must run guard");
+        // 4b. Kernel PM_QOS min-freq floor detection (Fit 8E policy0 1785MHz > 1555MHz)
+        assertTrue(TuningController.isKernelQosMinFloor(1555200, 2918400, 1785600, 1785600),
+                "unchanged higher min_freq after write is a kernel PM_QOS floor");
+        assertTrue(!TuningController.isKernelQosMinFloor(1555200, 2918400, 1785600, 1555200),
+                "min_freq successfully lowered back to target is a genuine override, not PM_QOS");
+        assertTrue(!TuningController.isKernelQosMinFloor(1555200, 2918400, 1363200, 1363200),
+                "lower min_freq is not a PM_QOS higher floor");
 
         // 5. Preset thermal isolation: switching sweetspot/emulator -> balanced/powersave/max/stock must NOT leak old thermal state!
         SysfsReader fakeSysfs = new SysfsReader();
@@ -436,6 +530,7 @@ public final class PocketPerfCoreTest {
 
         tc.applyPreset("balanced");
         assertEquals("balanced", tc.getActivePreset(), "activePreset=balanced");
+        assertEquals(95, tc.getThermalControl().safetySocTempC, "balanced resets safetySocTempC to 95C");
         assertEquals(960000, tc.getCpuTargets().get(0).minKhz, "balanced C0 min 960MHz");
         assertEquals(1689600, tc.getCpuTargets().get(1).minKhz, "balanced C1 min 1689MHz");
         assertEquals(342_000_000L, tc.getGpuTarget().minHz, "balanced GPU min 342MHz");
@@ -472,20 +567,27 @@ public final class PocketPerfCoreTest {
         assertTrue(tc.getThermalControl().relaxEnabled, "max enables relax");
         assertTrue(!tc.getThermalControl().cruiseEnabled, "max disables power cruise so 16W does not choke peak");
         assertNear(0.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "max cruise power unlimited");
-        assertEquals(90, tc.getAutoTdpConfig().maxTempC, "max syncs autoTdp temp 90C");
+        assertEquals(92, tc.getAutoTdpConfig().maxTempC, "max syncs autoTdp temp 92C");
+        assertEquals(97, tc.getThermalControl().safetySocTempC, "max raises SoC safety cutoff to 97C");
         assertNear(0.0, tc.getAutoTdpConfig().maxPowerW, 0.01, "max syncs autoTdp power unlimited");
 
         tc.applyPreset("performance");
         assertEquals("performance", tc.getActivePreset(), "activePreset=performance");
         assertEquals(1555200, tc.getCpuTargets().get(0).minKhz, "performance C0 min 1555MHz");
-        assertEquals(2649600, tc.getCpuTargets().get(1).minKhz, "performance C1 min 2649MHz Vmin knee");
+        assertEquals(2246400, tc.getCpuTargets().get(1).minKhz, "performance C1 min 2246MHz Vmin floor for full trim");
+        assertEquals(3513600, tc.getCpuTargets().get(1).maxKhz, "performance C1 max 3513MHz");
         assertEquals(734_000_000L, tc.getGpuTarget().minHz, "performance GPU min 734MHz");
+        assertEquals(1_100_000_000L, tc.getGpuTarget().maxHz, "performance GPU max unlocked to 1100MHz");
+        assertEquals("prime_balanced", tc.getSchedProfile(), "performance uses prime_balanced to avoid Prime contention");
         assertEquals(1211000L, TuningController.parseMaxLongFromWhitespace("350000 533000 806000 1211000\n"), "LLCC max freq parser");
         assertTrue(tc.getThermalControl().relaxEnabled, "performance enables relax");
         assertTrue(tc.getThermalControl().cruiseEnabled, "performance enables high-headroom cruise");
-        assertNear(21.0, tc.getThermalControl().cruiseMaxPowerW, 0.05, "performance cruise power 21.0W");
-        assertEquals(90, tc.getAutoTdpConfig().maxTempC, "performance syncs autoTdp temp 90C");
-        assertNear(21.0, tc.getAutoTdpConfig().maxPowerW, 0.05, "performance syncs autoTdp power 21.0W");
+        assertEquals(92, tc.getThermalControl().cruiseSocTempC, "performance cruise temp 92C");
+        assertEquals(97, tc.getThermalControl().safetySocTempC, "performance safety SoC temp 97C");
+        assertEquals(45, tc.getThermalControl().safetyBatTempC, "performance keeps battery safety strictly 45C");
+        assertNear(19.5, tc.getThermalControl().cruiseMaxPowerW, 0.05, "performance cruise power 19.5W");
+        assertEquals(92, tc.getAutoTdpConfig().maxTempC, "performance syncs autoTdp temp 92C");
+        assertNear(19.5, tc.getAutoTdpConfig().maxPowerW, 0.05, "performance syncs autoTdp power 19.5W");
 
         // Bidirectional unified wall sync: Auto-TDP -> ThermalControl and ThermalControl -> Auto-TDP (including 55..69C range)
         Models.AutoTdpConfig customTdp = tc.getAutoTdpConfig().copy();
@@ -513,9 +615,16 @@ public final class PocketPerfCoreTest {
         assertEquals(65, tc.getFanConfig().maxPct, "applyPreset preserves user fan maxPct ceiling");
         assertTrue(Models.FanConfig.curvesEqual(tc.getFanConfig().curve, Models.FanConfig.defaultBalancedCurve()), "sweetspot uses quieter balanced fan curve");
 
+        tc.applyPreset("performance");
+        assertEquals(97, tc.getThermalControl().safetySocTempC, "performance raises safetySocTempC to 97C");
+        tc.applyPreset("balanced");
+        assertEquals(95, tc.getThermalControl().safetySocTempC, "performance->balanced resets safetySocTempC back to 95C");
+        tc.applyPreset("max");
+        assertEquals(97, tc.getThermalControl().safetySocTempC, "max raises safetySocTempC to 97C");
         tc.applyPreset("stock");
         assertEquals("stock", tc.getActivePreset(), "activePreset=stock");
         assertEquals(100, tc.getFanConfig().maxPct, "stock resets fan maxPct to 100");
+        assertEquals(95, tc.getThermalControl().safetySocTempC, "stock resets safetySocTempC back to 95C");
         assertEquals(88, tc.getThermalControl().cruiseSocTempC, "stock resets unified temp to 88C");
         assertEquals(88, tc.getAutoTdpConfig().maxTempC, "stock resets autoTdp temp to 88C");
         assertNear(0.0, tc.getThermalControl().cruiseMaxPowerW, 0.01, "stock resets unified power to unlimited");
@@ -565,6 +674,121 @@ public final class PocketPerfCoreTest {
         assertTrue(!limiter.recordFailure(t0 + 16_500L), "fresh window after lockout expiry");
         limiter.recordSuccess();
         assertTrue(!limiter.isLocked(t0 + 16_600L), "success clears limiter state");
+    }
+
+    private static void testOutboundQueueBackpressure() {
+        DaemonMain.OutboundQueue q = new DaemonMain.OutboundQueue(6, 3, 4);
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerTelemetry("t1"), "telemetry 1 enqueued");
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerTelemetry("t2"), "telemetry 2 enqueued");
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerTelemetry("t3"), "telemetry 3 enqueued");
+        // Backlog cap reached -> non-blocking drop without eviction yet
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t4"), "drop 1 when telemetry backlog full");
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t5"), "drop 2");
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t6"), "drop 3");
+
+        // Control messages must still enqueue cleanly even while telemetry backlog is full
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerControl("c1"), "control msg accepted under telemetry pressure");
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerControl("c2"), "control msg 2 accepted");
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerControl("c3"), "control msg 3 accepted");
+        // Queue total is now 6 (3 telemetry + 3 control); another control msg must evict oldest telemetry (t1) to make room
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerControl("c4"), "control msg evicts stale telemetry when full");
+        assertEquals(6, q.size(), "queue remains strictly bounded");
+        assertEquals("t2", q.pollNextImmediate(), "oldest telemetry t1 was evicted first");
+
+        // Draining a telemetry item resets consecutive drop counter on next successful enqueue
+        assertEquals(DaemonMain.OutboundQueue.ENQUEUED, q.offerTelemetry("t7"), "healthy drain resets drop counter");
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t8"), "fresh drop 1");
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t9"), "fresh drop 2");
+        assertEquals(DaemonMain.OutboundQueue.DROPPED, q.offerTelemetry("t10"), "fresh drop 3");
+        assertEquals(DaemonMain.OutboundQueue.EVICT_STALLED, q.offerTelemetry("t11"), "4th consecutive drop evicts frozen/stalled client");
+
+        q.close();
+        assertEquals(0, q.size(), "close clears queue");
+        assertEquals(DaemonMain.OutboundQueue.EVICT_STALLED, q.offerControl("after_close"), "closed queue rejects writes");
+    }
+
+    private static void testAppProfilePresetAndRestore() {
+        SysfsReader fakeSysfs = new SysfsReader();
+        Models.DeviceCaps caps = fakeSysfs.getCaps();
+        caps.canControl = false;
+        Models.CpuClusterInfo c0 = new Models.CpuClusterInfo();
+        c0.id = 0;
+        c0.cpus = Arrays.asList(0, 1, 2, 3, 4, 5);
+        c0.availableFreqsKhz = Arrays.asList(384000, 960000, 1363200, 1555200, 2400000, 2918400, 3532800);
+        c0.availableGovernors = Arrays.asList("walt", "performance");
+        Models.CpuClusterInfo c1 = new Models.CpuClusterInfo();
+        c1.id = 1;
+        c1.cpus = Arrays.asList(6, 7);
+        c1.availableFreqsKhz = Arrays.asList(1017600, 1689600, 2246400, 2649600, 3072000, 3513600, 4320000);
+        c1.availableGovernors = Arrays.asList("walt", "performance");
+        caps.cpuClusters.add(c0);
+        caps.cpuClusters.add(c1);
+        caps.gpu.available = true;
+        caps.gpu.availableFreqsHz = Arrays.asList(160_000_000L, 342_000_000L, 660_000_000L, 734_000_000L, 832_000_000L, 1_050_000_000L, 1_100_000_000L);
+
+        TuningController tc = new TuningController(fakeSysfs);
+        tc.initFromCurrentHardware();
+        tc.applyPreset("balanced");
+        assertEquals(84, tc.getThermalControl().cruiseSocTempC, "global balanced temp 84C");
+
+        // Build preset-bound game profile with explicit Auto-TDP + Quiet Fan + custom 86C/18W wall
+        Models.AppProfile gp = new Models.AppProfile();
+        gp.pkg = "com.game.endfield";
+        gp.label = "终末地";
+        gp.preset = "performance";
+        gp.fan = new Models.FanConfig();
+        gp.fan.mode = "curve";
+        gp.fan.curve = Models.FanConfig.defaultQuietCurve();
+        gp.autoTdp = new Models.AutoTdpConfig();
+        gp.autoTdp.enabled = true;
+        gp.autoTdp.targetFps = 90;
+        gp.thermalControl = new Models.ThermalControlConfig();
+        gp.thermalControl.cruiseSocTempC = 86;
+        gp.thermalControl.cruiseMaxPowerW = 18.0;
+
+        // Round-trip through JSON map
+        Models.AppProfile rt = Models.AppProfile.fromMap(gp.toMap());
+        assertEquals("performance", rt.preset, "AppProfile preset JSON round-trip");
+        assertTrue(rt.thermalControl != null && rt.thermalControl.cruiseSocTempC == 86, "AppProfile thermalControl JSON round-trip");
+
+        java.io.File tmpDir = new java.io.File(System.getProperty("java.io.tmpdir"), "pp_prof_test_" + System.nanoTime());
+        ProfileManager pm = new ProfileManager(tmpDir);
+        pm.saveProfile(rt);
+
+        // Entering game applies full performance preset + overrides
+        assertTrue(pm.onForegroundPackage("com.game.endfield", tc), "entering profiled game triggers switch");
+        assertEquals("performance", tc.getActivePreset(), "game profile activates performance preset");
+        assertTrue(tc.getThermalControl().relaxEnabled, "performance profile enables thermal relax");
+        assertTrue(tc.getAutoTdpConfig().enabled && tc.getAutoTdpConfig().targetFps == 90, "game profile enables 90fps Auto-TDP");
+        assertEquals(86, tc.getThermalControl().cruiseSocTempC, "game profile overrides temp 86C");
+        assertNear(18.0, tc.getAutoTdpConfig().maxPowerW, 0.01, "game profile syncs 18W to Auto-TDP");
+        assertTrue(Models.FanConfig.curvesEqual(tc.getFanConfig().curve, Models.FanConfig.defaultQuietCurve()), "game profile applies quiet fan override");
+
+        // Preset-bound profile without thermalControl override keeps preset's native 92C / 19.5W wall
+        Models.AppProfile gpDefaultWall = new Models.AppProfile();
+        gpDefaultWall.pkg = "com.game.bench";
+        gpDefaultWall.label = "3DMark";
+        gpDefaultWall.preset = "performance";
+        gpDefaultWall.fan = new Models.FanConfig();
+        gpDefaultWall.fan.mode = "inherit";
+        gpDefaultWall.autoTdp = new Models.AutoTdpConfig();
+        gpDefaultWall.autoTdp.enabled = false;
+        pm.saveProfile(gpDefaultWall);
+        assertTrue(pm.onForegroundPackage("com.game.bench", tc), "switching directly to second profiled game");
+        assertEquals(92, tc.getThermalControl().cruiseSocTempC, "preset profile preserves native 92C wall");
+        assertNear(19.5, tc.getThermalControl().cruiseMaxPowerW, 0.05, "preset profile preserves native 19.5W wall");
+
+        // Leaving game back to launcher restores complete global balanced snapshot!
+        assertTrue(pm.onForegroundPackage("com.android.launcher", tc), "leaving game restores global snapshot");
+        assertEquals("balanced", tc.getActivePreset(), "global balanced preset restored");
+        assertTrue(!tc.getThermalControl().relaxEnabled, "global relax=false restored");
+        assertEquals(84, tc.getThermalControl().cruiseSocTempC, "global 84C temp restored");
+        assertNear(12.5, tc.getThermalControl().cruiseMaxPowerW, 0.05, "global 12.5W power restored");
+        assertTrue(!tc.getAutoTdpConfig().enabled, "global Auto-TDP off restored");
+
+        // Cleanup temp dir
+        new java.io.File(tmpDir, "profiles.json").delete();
+        tmpDir.delete();
     }
 
     private static Models.TelemetrySample makeSample(double fps, double ftMs, double cpuLoad, double gpuLoad,

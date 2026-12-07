@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Direct in-process sysfs controller for CPU clusters, Adreno KGSL GPU, PWM fan curves,
@@ -31,6 +32,7 @@ public final class TuningController {
     private long lastTargetChangeNs = 0L;
     private long guardGraceNs = 900_000_000L;
     private int[] minFreqDriftTicks = new int[0];
+    private int[] qosMinFloorKhz = new int[0];
     private double smoothedFanTempC = 45.0;
     private int lastAppliedFanPct = -1;
     private int lastAppliedFanPwmRaw = -1;
@@ -40,7 +42,9 @@ public final class TuningController {
     private int coolRecoverTicks = 0;
     private int cruiseTickCounter = 0;
     private int cruiseCoolHoldTicks = 0;
+    private int cruiseGpuTrimCooldown = 0;
     private int[] cruiseClusterTrimSteps = new int[0];
+    private double[] emaCruiseClusterLoad = new double[0];
     private int cruiseGpuTrimSteps = 0;
     private double emaCruiseSocC = -1.0;
     private double emaCruisePowerW = -1.0;
@@ -55,12 +59,13 @@ public final class TuningController {
     private String origGpuModPercent = "";
     private final java.util.Map<String, String> origLlccBwmonMax = new java.util.LinkedHashMap<>();
 
-    // Non-blocking background helper for periodic ThermalHeadroom=0.5 injection (zero 500ms loop jitter)
+    // Non-blocking single-flight background helper for periodic ThermalHeadroom=0.5 injection (zero 500ms loop jitter)
     private final ExecutorService thermalHelperExec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "PocketPerf-ThermalHelper");
         t.setDaemon(true);
         return t;
     });
+    private final AtomicBoolean thermalInjectInFlight = new AtomicBoolean(false);
 
     // Bind-mount shield for pwm1: deflects vendor 5s fan overwrites (e.g. AYANEO gamewindow)
     // while PocketPerf writes directly to the held real kernel sysfs FD.
@@ -126,6 +131,9 @@ public final class TuningController {
         lastTargetChangeNs = System.nanoTime();
         if (minFreqDriftTicks.length > 0) {
             java.util.Arrays.fill(minFreqDriftTicks, 0);
+        }
+        if (qosMinFloorKhz.length > 0) {
+            java.util.Arrays.fill(qosMinFloorKhz, 0);
         }
     }
 
@@ -309,6 +317,8 @@ public final class TuningController {
             }
             autoTdpConfig.enabled = false;
             autoTdpEngine.reset();
+            thermalControl.safetySocTempC = 95;
+            thermalControl.safetyBatTempC = 45;
             syncUnifiedThermalPowerWall(88, 0.0);
             for (int i = 0; i < caps.cpuClusters.size() && i < cpuTargets.size(); i++) {
                 Models.CpuClusterInfo ci = caps.cpuClusters.get(i);
@@ -347,6 +357,7 @@ public final class TuningController {
         boolean wantThermalRelax = false;
         boolean wantCruise = false;
         int cruiseTargetSoc = 88;
+        int safetyTargetSoc = 95;
         double cruiseTargetW = 17.5;
         int gpuModPercent = 100;
         String targetSchedProfile = null;
@@ -410,21 +421,23 @@ public final class TuningController {
             gpuModPercent = 155;
             targetSchedProfile = "prime_aggressive";
         } else if ("performance".equals(p)) {
-            // 90-120FPS High-FPS tier: C0 1555~2918M, C1 2649~3513M, GPU 734~1050M + mod_percent=180 (zero TZ drop lag!)
-            // + WALT prime_aggressive + Cruise 90C / 21W
+            // 90-120FPS High-FPS & GPU-heavy tier: C0 1555~2918M, C1 2246~3513M (saturated C1 protected at 2649M Vmin knee),
+            // GPU 734~1100M + mod_percent=180 + WALT prime_balanced + Cruise 92C / 19.5W (safety 97C SoC / 45C Bat)
+            // 92C thermal wall genuinely unlocks steady-state 967~1050MHz on Fit 8E instead of collapsing to 900MHz like 88C sweetspot
             cpuMinRatio = 0.372;
             cpuRatio = 0.805;
-            primeMinRatio = 0.494;
+            primeMinRatio = 0.372;
             primeRatio = 0.756;
             gpuMinRatio = 0.611;
-            gpuRatio = 0.945;
+            gpuRatio = 1.00;
             fanCurve = Models.FanConfig.defaultPerformanceCurve();
             wantThermalRelax = true;
             wantCruise = true;
-            cruiseTargetSoc = 90;
-            cruiseTargetW = 21.0;
+            cruiseTargetSoc = 92;
+            safetyTargetSoc = 97;
+            cruiseTargetW = 19.5;
             gpuModPercent = 180;
-            targetSchedProfile = "prime_aggressive";
+            targetSchedProfile = "prime_balanced";
         } else if ("max".equals(p)) {
             // Peak 120FPS / benchmark release: C0 1996~3532M, C1 3072~4320M, GPU 832~1100M + mod_percent=200
             cpuMinRatio = 0.512;
@@ -436,7 +449,8 @@ public final class TuningController {
             fanCurve = Models.FanConfig.defaultPerformanceCurve();
             wantThermalRelax = true;
             wantCruise = false;
-            cruiseTargetSoc = 90;
+            cruiseTargetSoc = 92;
+            safetyTargetSoc = 97;
             cruiseTargetW = 0.0;
             gpuModPercent = 200;
             targetSchedProfile = "prime_aggressive";
@@ -487,7 +501,7 @@ public final class TuningController {
         fc.curve = fanCurve;
         setFan(fc);
 
-        if (targetSchedProfile != null && caps.canControl) {
+        if (targetSchedProfile != null) {
             setSchedProfile(targetSchedProfile);
         }
         if (caps.canControl) {
@@ -500,7 +514,7 @@ public final class TuningController {
             tc.cruiseEnabled = wantCruise;
             tc.cruiseSocTempC = cruiseTargetSoc;
             tc.cruiseMaxPowerW = cruiseTargetW;
-            tc.safetySocTempC = 95;
+            tc.safetySocTempC = safetyTargetSoc;
             tc.safetyBatTempC = 45;
             tc.autoRecover = true;
             if (caps.canControl) {
@@ -521,23 +535,94 @@ public final class TuningController {
                     thermalControl.cruiseStatus = "off";
                 }
             }
+            thermalControl.safetySocTempC = safetyTargetSoc;
+            thermalControl.safetyBatTempC = 45;
             syncUnifiedThermalPowerWall(cruiseTargetSoc, cruiseTargetW);
         }
         activePreset = p;
         markTargetChanged();
     }
 
+    public static boolean isBuiltInPreset(String preset) {
+        if (preset == null) return false;
+        String p = preset.toLowerCase(java.util.Locale.US);
+        return "powersave".equals(p) || "balanced".equals(p) || "sweetspot".equals(p)
+                || "emulator".equals(p) || "performance".equals(p) || "max".equals(p)
+                || "stock".equals(p);
+    }
+
+    /**
+     * Applies a per-game AppProfile cleanly:
+     * - If bound to a built-in preset, runs applyPreset() first (bringing full WALT/KGSL/LLCC/Thermal tweaks),
+     *   then layers any explicit per-game Fan / Auto-TDP / unified Thermal-Power overrides on top.
+     * - If custom/legacy, restores explicit CPU/GPU/Fan/Auto-TDP/Thermal/Sched snapshot.
+     */
+    public synchronized void applyAppProfile(Models.AppProfile profile) {
+        if (profile == null) return;
+        if (isBuiltInPreset(profile.preset)) {
+            applyPreset(profile.preset);
+            if (profile.schedProfile != null && !profile.schedProfile.isEmpty() && sysfs.getCaps().canControl) {
+                setSchedProfile(profile.schedProfile);
+            }
+            if (profile.fan != null && profile.fan.mode != null
+                    && !profile.fan.mode.isEmpty() && !"inherit".equalsIgnoreCase(profile.fan.mode)) {
+                Models.FanConfig fc = profile.fan.copy();
+                // Keep user's global fan maxPct cap if profile didn't explicitly tighten it
+                if (fc.maxPct >= 100 && this.fanConfig.maxPct < 100) {
+                    fc.maxPct = this.fanConfig.maxPct;
+                }
+                setFan(fc);
+            }
+            if (profile.thermalControl != null) {
+                Models.ThermalControlConfig tc = thermalControl.copy();
+                tc.cruiseSocTempC = profile.thermalControl.cruiseSocTempC;
+                tc.cruiseMaxPowerW = profile.thermalControl.cruiseMaxPowerW;
+                if (sysfs.getCaps().canControl) {
+                    setThermalControl(tc);
+                } else {
+                    syncUnifiedThermalPowerWall(tc.cruiseSocTempC, tc.cruiseMaxPowerW);
+                }
+            }
+            if (profile.autoTdp != null) {
+                Models.AutoTdpConfig ac = profile.autoTdp.copy();
+                // Always keep the unified wall from thermalControl override (if provided) or the preset's own wall!
+                ac.maxTempC = this.thermalControl.cruiseSocTempC;
+                ac.maxPowerW = this.thermalControl.cruiseMaxPowerW;
+                setAutoTdp(ac);
+                if (this.autoTdpConfig.enabled) {
+                    autoTdpEngine.configureBounds(sysfs.getCaps(), cpuTargets, gpuTarget);
+                }
+            }
+            activePreset = profile.preset.toLowerCase(java.util.Locale.US);
+            markTargetChanged();
+            return;
+        }
+        applyProfileSnapshot(profile.cpuTargets, profile.gpuTarget, profile.fan, profile.autoTdp,
+                profile.thermalControl, profile.schedProfile,
+                (profile.preset != null && !profile.preset.isEmpty()) ? profile.preset : "profile");
+    }
+
     public synchronized void applyProfileSnapshot(List<Models.CpuClusterTarget> cpus,
                                                   Models.GpuTarget gpu,
                                                   Models.FanConfig fan,
                                                   Models.AutoTdpConfig autoTdp) {
-        applyProfileSnapshot(cpus, gpu, fan, autoTdp, "profile");
+        applyProfileSnapshot(cpus, gpu, fan, autoTdp, null, null, "profile");
     }
 
     public synchronized void applyProfileSnapshot(List<Models.CpuClusterTarget> cpus,
                                                   Models.GpuTarget gpu,
                                                   Models.FanConfig fan,
                                                   Models.AutoTdpConfig autoTdp,
+                                                  String presetTag) {
+        applyProfileSnapshot(cpus, gpu, fan, autoTdp, null, null, presetTag);
+    }
+
+    public synchronized void applyProfileSnapshot(List<Models.CpuClusterTarget> cpus,
+                                                  Models.GpuTarget gpu,
+                                                  Models.FanConfig fan,
+                                                  Models.AutoTdpConfig autoTdp,
+                                                  Models.ThermalControlConfig thermal,
+                                                  String schedProf,
                                                   String presetTag) {
         if (cpus != null) {
             for (int i = 0; i < cpus.size() && i < cpuTargets.size(); i++) {
@@ -551,7 +636,18 @@ public final class TuningController {
             gpuTarget.locked = gpu.locked;
         }
         applyAllTargetsHardware();
-        if (fan != null) setFan(fan);
+        if (fan != null && !"inherit".equalsIgnoreCase(fan.mode)) setFan(fan);
+        if (schedProf != null && !schedProf.isEmpty() && sysfs.getCaps().canControl) {
+            setSchedProfile(schedProf);
+        }
+        if (thermal != null) {
+            if (sysfs.getCaps().canControl) {
+                setThermalControl(thermal);
+            } else {
+                thermalControl = thermal.copy();
+                syncUnifiedThermalPowerWall(thermal.cruiseSocTempC, thermal.cruiseMaxPowerW);
+            }
+        }
         if (autoTdp != null) {
             setAutoTdp(autoTdp);
             if (this.autoTdpConfig.enabled) {
@@ -816,6 +912,7 @@ public final class TuningController {
     }
 
     public synchronized void restoreThermalOnShutdown() {
+        thermalHelperExec.shutdownNow();
         releaseFanShield();
         applySystemStabilityTweaks(false, 100);
         if (!"stock".equals(schedProfile)) {
@@ -831,6 +928,10 @@ public final class TuningController {
         if (cruiseClusterTrimSteps.length != n) {
             cruiseClusterTrimSteps = new int[n];
         }
+        if (emaCruiseClusterLoad.length != n) {
+            emaCruiseClusterLoad = new double[n];
+            java.util.Arrays.fill(emaCruiseClusterLoad, -1.0);
+        }
     }
 
     private boolean hasAnyClusterTrim() {
@@ -843,8 +944,10 @@ public final class TuningController {
     private void resetCruiseState() {
         cruiseTickCounter = 0;
         cruiseCoolHoldTicks = 0;
+        cruiseGpuTrimCooldown = 0;
         ensureCruiseClusterArray();
         java.util.Arrays.fill(cruiseClusterTrimSteps, 0);
+        java.util.Arrays.fill(emaCruiseClusterLoad, -1.0);
         cruiseGpuTrimSteps = 0;
         emaCruiseSocC = -1.0;
         emaCruisePowerW = -1.0;
@@ -962,6 +1065,12 @@ public final class TuningController {
                         ? clusterCurMhz[i] / 1000.0 : fMaxGhz * 0.80;
 
                 int domType = (i == 0 || cores >= 4) ? 0 : 1;
+                // Only hold Prime C1 at its Vmin knee (2.68GHz ref) when GPU is NOT already saturated (<92% load):
+                // in 99% GPU-bound workloads (Wild Life / GPU-limited 3D), letting C1 drop to 2246MHz frees ~0.7W / 1.6C for higher GPU clocks!
+                double refFGhz = (fMaxGhz > 0.2) ? (fCurGhz / fMaxGhz) * (domType == 0 ? 3.5328 : 4.3200) : fCurGhz;
+                if (domType == 1 && gpuLoadPct < 92.0 && load >= 75.0 && refFGhz <= 2.68 && t < targetSocC) {
+                    continue;
+                }
                 // Evaluate package voltage-cliff cost without penalizing a busy bottleneck core 3x against light C0
                 double effLoadForCost = (domType == 0) ? Math.max(load, 40.0) : load;
                 double margW = evalQuadraticMarginalWPer1Pct(fCurGhz, fMaxGhz, effLoadForCost, domType);
@@ -998,14 +1107,16 @@ public final class TuningController {
                 double gCurGhz = (gpuCurMhz > 100.0) ? gpuCurMhz / 1000.0 : gMaxGhz * 0.90;
                 double margGpu = evalQuadraticMarginalWPer1Pct(gCurGhz, gMaxGhz, gpuLoadPct, 2);
 
-                // Strongly protect full-load GPU (>=88%) unless GPU die itself is strictly hotter than CPU or at extreme 1100MHz cliff
+                // Strongly protect full-load GPU (>=88%) until spare CPU headroom is trimmed first;
+                // only bypass CPU trimming when GPU is non-bottleneck (<88%) OR approaching critical safety cutoff (>= targetSocC + 4.5C)
                 double wGpu = (gpuLoadPct >= 88.0) ? 3.4 : (gpuLoadPct >= 65.0 ? 1.8 : 0.7);
-                boolean gpuHotspot = gpuTempC > maxCpuT + 4.5 && gpuTempC > targetSocC + 2.0;
-                if (gpuHotspot) wGpu *= 0.45;
+                boolean gpuCriticalHotspot = gpuTempC >= targetSocC + 4.5 && gpuTempC > maxCpuT + 3.0;
+                boolean gpuNonBottleneckHotspot = gpuLoadPct < 88.0 && gpuTempC > maxCpuT + 4.5 && gpuTempC > targetSocC + 2.0;
+                if (gpuCriticalHotspot || gpuNonBottleneckHotspot) wGpu *= 0.45;
                 double gpuScore = (margGpu / wGpu) * (1.0 / (1.0 + 0.25 * curGpuTrim));
 
                 boolean gpuExtremeCliff = (gCurGhz >= gMaxGhz * 0.98) && (gpuLoadPct < 92.0);
-                if (bestCpuIdx < 0 || gpuHotspot || (gpuExtremeCliff && gpuScore > bestCpuScore)) {
+                if (bestCpuIdx < 0 || gpuCriticalHotspot || gpuNonBottleneckHotspot || (gpuExtremeCliff && gpuScore > bestCpuScore)) {
                     out[n] = curGpuTrim + 1;
                     out[n + 1] = 2;
                     return out;
@@ -1022,7 +1133,24 @@ public final class TuningController {
         }
 
         if (coolReady) {
-            // Priority 1: Always restore bottleneck GPU first to maximize FPS
+            // Priority 0: Only recover a starved Prime cluster (<2.60GHz ref) ahead of GPU when GPU is NOT already 92%+ bottlenecked
+            if (gpuLoadPct < 92.0) {
+                for (int i = 1; i < n; i++) {
+                    if (curClusterTrim[i] <= 0) continue;
+                    double load = (i < clusterLoadsPct.length) ? clusterLoadsPct[i] : 0.0;
+                    double fMaxGhz = (i < clusterMaxMhz.length && clusterMaxMhz[i] > 200.0)
+                            ? clusterMaxMhz[i] / 1000.0 : 4.320;
+                    double fCurGhz = (i < clusterCurMhz.length && clusterCurMhz[i] > 200.0)
+                            ? clusterCurMhz[i] / 1000.0 : fMaxGhz * 0.70;
+                    double refFGhz = (fMaxGhz > 0.2) ? (fCurGhz / fMaxGhz) * 4.3200 : fCurGhz;
+                    if (load >= 80.0 && refFGhz < 2.60) {
+                        out[i] = curClusterTrim[i] - 1;
+                        out[n + 1] = 3;
+                        return out;
+                    }
+                }
+            }
+            // Priority 1: Restore bottleneck GPU first to maximize FPS
             if (curGpuTrim > 0) {
                 out[n] = curGpuTrim - 1;
                 out[n + 1] = 3;
@@ -1135,8 +1263,16 @@ public final class TuningController {
             headroomInjectTicks++;
             if (headroomInjectTicks >= 10) {
                 headroomInjectTicks = 0;
-                thermalHelperExec.execute(() -> SysfsReader.execQuick(
-                        "cmd thermalservice inject-temperature SKIN NONE skin 35.0", 600));
+                if (thermalInjectInFlight.compareAndSet(false, true)) {
+                    thermalHelperExec.execute(() -> {
+                        try {
+                            SysfsReader.execQuick(
+                                    "cmd thermalservice inject-temperature SKIN NONE skin 35.0", 600);
+                        } finally {
+                            thermalInjectInFlight.set(false);
+                        }
+                    });
+                }
             }
         } else {
             headroomInjectTicks = 0;
@@ -1178,6 +1314,12 @@ public final class TuningController {
         }
         if (sample.power != null && sample.power.systemW >= 0.0) {
             emaCruisePowerW = (emaCruisePowerW < 0.0) ? sample.power.systemW : (emaCruisePowerW * 0.65 + sample.power.systemW * 0.35);
+        }
+        ensureCruiseClusterArray();
+        for (int i = 0; i < emaCruiseClusterLoad.length && i < sample.cpuClusters.size(); i++) {
+            double rawL = sample.cpuClusters.get(i).loadPct;
+            emaCruiseClusterLoad[i] = (emaCruiseClusterLoad[i] < 0.0)
+                    ? rawL : (emaCruiseClusterLoad[i] * 0.65 + rawL * 0.35);
         }
 
         // 1. Auto-TDP closed-loop frequency control OR Thermal Cruise + Manual Anti-Override Guard
@@ -1226,7 +1368,14 @@ public final class TuningController {
         }
 
         // 3. Skin + SoC dual-input fan curve with user maxPct ceiling
-        if (sysfs.getFanNode().available && "curve".equalsIgnoreCase(fanConfig.mode)) {
+        //    (If hardware safety watchdog just tripped above 95C, hold 100% cooling until SoC drops <= 80C!)
+        boolean safetyCoolingHold = thermalControl.safetyTripped
+                && (sample.tempsC.soc > 80.0 || sample.tempsC.battery > 41.0);
+        if (sysfs.getFanNode().available && safetyCoolingHold) {
+            if (lastAppliedFanPct != 100) {
+                applyFanPercent(100);
+            }
+        } else if (sysfs.getFanNode().available && "curve".equalsIgnoreCase(fanConfig.mode)) {
             double baseSoc = sample.tempsC.soc > 5.0 ? sample.tempsC.soc : sample.tempsC.battery;
             double effTemp = Models.FanConfig.computeEffectiveFanTemp(baseSoc, sample.tempsC.skin);
             if (effTemp > 5.0) {
@@ -1314,10 +1463,20 @@ public final class TuningController {
         return overridden;
     }
 
+    /**
+     * Pure-logic anti-double-trim settling window (unit-tested in host JVM):
+     * after stepping GPU down 1 OPP tier (-1.6 to -2.7W), wait 2s for die thermal inertia to settle
+     * before allowing another GPU trim — unless GPU approaches emergency cutoff (>= targetSocC + 4.5C).
+     */
+    public static boolean shouldDeferRepeatGpuTrim(int cooldownTicks, double gpuTempC, int targetSocC) {
+        return cooldownTicks > 0 && gpuTempC < (targetSocC + 4.5);
+    }
+
     private boolean runManualThermalCruiseTick(Models.TelemetrySample sample) {
         cruiseTickCounter++;
         if (cruiseTickCounter < 2) return false; // evaluate every ~1.0s
         cruiseTickCounter = 0;
+        if (cruiseGpuTrimCooldown > 0) cruiseGpuTrimCooldown--;
 
         Models.DeviceCaps caps = sysfs.getCaps();
         ensureCruiseClusterArray();
@@ -1332,7 +1491,9 @@ public final class TuningController {
         for (int i = 0; i < n; i++) {
             cTemps[i] = (i < sample.cpuClusters.size() && sample.cpuClusters.get(i).tempC > 5.0)
                     ? sample.cpuClusters.get(i).tempC : sample.tempsC.cpu;
-            cLoads[i] = (i < sample.cpuClusters.size()) ? sample.cpuClusters.get(i).loadPct : 50.0;
+            double rawL = (i < sample.cpuClusters.size()) ? sample.cpuClusters.get(i).loadPct : 50.0;
+            cLoads[i] = (i < emaCruiseClusterLoad.length && emaCruiseClusterLoad[i] >= 0.0)
+                    ? emaCruiseClusterLoad[i] : rawL;
             Models.CpuClusterInfo ci = (i < caps.cpuClusters.size()) ? caps.cpuClusters.get(i) : null;
             cCores[i] = (ci != null) ? ci.cpus.size() : 2;
             double tableMaxMhz = (ci != null && !ci.availableFreqsKhz.isEmpty())
@@ -1350,6 +1511,8 @@ public final class TuningController {
                 ? caps.gpu.availableFreqsHz.get(caps.gpu.availableFreqsHz.size() - 1) / 1_000_000.0 : 1100.0;
         double gpuEffMhz = caps.gpu.available ? effectiveCruiseGpuMaxHz(caps) / 1_000_000.0 : sample.gpuMaxMhz;
 
+        // Keep responsive -1.5C / 2s recovery so GPU utilizes the full thermal wall (91.4C vs wasting headroom at 90.8C),
+        // while relying on the 2s post-GPU-trim settling cooldown above to eliminate double-trim dips.
         boolean coolBand = emaCruiseSocC < (thermalControl.cruiseSocTempC - 1.5)
                 && (thermalControl.cruiseMaxPowerW <= 2.0 || emaCruisePowerW < (thermalControl.cruiseMaxPowerW - 1.0));
         if (coolBand && (hasAnyClusterTrim() || cruiseGpuTrimSteps > 0)) {
@@ -1357,7 +1520,7 @@ public final class TuningController {
         } else {
             cruiseCoolHoldTicks = 0;
         }
-        boolean coolReady = cruiseCoolHoldTicks >= 2; // 2s hysteresis so trimmed Prime/GPU recovers promptly once cool
+        boolean coolReady = cruiseCoolHoldTicks >= 2;
 
         int[] res = computeMarginalCruiseStep(
                 emaCruiseSocC, sample.tempsC.gpu, sample.gpuLoadPct,
@@ -1368,6 +1531,14 @@ public final class TuningController {
                 cruiseGpuTrimSteps, maxGpuTrim,
                 coolReady);
 
+        int nextGpu = res[n];
+        int action = res[n + 1];
+        if (nextGpu > cruiseGpuTrimSteps
+                && shouldDeferRepeatGpuTrim(cruiseGpuTrimCooldown, sample.tempsC.gpu, thermalControl.cruiseSocTempC)) {
+            nextGpu = cruiseGpuTrimSteps;
+            action = 0;
+        }
+
         boolean trimChanged = false;
         int trimmedClusterIdx = -1;
         for (int i = 0; i < n; i++) {
@@ -1377,10 +1548,11 @@ public final class TuningController {
                 cruiseClusterTrimSteps[i] = res[i];
             }
         }
-        int nextGpu = res[n];
-        int action = res[n + 1];
         if (nextGpu != cruiseGpuTrimSteps) {
             trimChanged = true;
+            if (nextGpu > cruiseGpuTrimSteps) {
+                cruiseGpuTrimCooldown = 2; // let 1.6-2.7W GPU step-down cool die before considering another GPU drop
+            }
             cruiseGpuTrimSteps = nextGpu;
         }
         if (action == 3) cruiseCoolHoldTicks = 0;
@@ -1506,6 +1678,15 @@ public final class TuningController {
         return best;
     }
 
+    /**
+     * Pure-logic kernel PM_QOS min-freq floor detector (unit-tested in host JVM):
+     * returns true when writing scaling_min_freq left the kernel clamped at the exact same higher floor
+     * (e.g. vendor PerfHAL holding policy0 min at 1785MHz > preset 1555MHz), preventing 500ms override storms.
+     */
+    public static boolean isKernelQosMinFloor(int wantMin, int wantMax, int liveMin, int afterWriteMin) {
+        return liveMin > wantMin && liveMin <= wantMax && afterWriteMin == liveMin;
+    }
+
     private boolean enforceGuard(Models.TelemetrySample sample) {
         if (shouldSkipGuardForRecentChange(sample.sampledMonoNs, lastTargetChangeNs, System.nanoTime(), guardGraceNs)) {
             return false;
@@ -1515,10 +1696,14 @@ public final class TuningController {
         if (minFreqDriftTicks.length != cpuTargets.size()) {
             minFreqDriftTicks = new int[cpuTargets.size()];
         }
+        if (qosMinFloorKhz.length != cpuTargets.size()) {
+            qosMinFloorKhz = new int[cpuTargets.size()];
+        }
         for (int i = 0; i < cpuTargets.size() && i < caps.cpuClusters.size() && i < sample.cpuClusters.size(); i++) {
             Models.CpuClusterTarget t = cpuTargets.get(i);
             if (!t.locked) {
                 minFreqDriftTicks[i] = 0;
+                qosMinFloorKhz[i] = 0;
                 continue;
             }
             Models.CpuClusterInfo ci = caps.cpuClusters.get(i);
@@ -1532,6 +1717,12 @@ public final class TuningController {
 
             if (!maxMismatch && !minMismatch && !govMismatch) {
                 minFreqDriftTicks[i] = 0;
+                qosMinFloorKhz[i] = 0;
+                continue;
+            }
+            // Fast-path skip when only minKhz differs and matches a known un-overridable kernel PM_QOS floor
+            if (!maxMismatch && !govMismatch && minMismatch
+                    && qosMinFloorKhz[i] > wantMin && cur.minKhz == qosMinFloorKhz[i]) {
                 continue;
             }
 
@@ -1545,7 +1736,11 @@ public final class TuningController {
 
             if (!liveMaxDiff && !liveMinDiff && !liveGovDiff) {
                 minFreqDriftTicks[i] = 0;
+                qosMinFloorKhz[i] = 0;
                 continue;
+            }
+            if (!liveMinDiff || liveMin <= wantMin) {
+                qosMinFloorKhz[i] = 0;
             }
 
             // Debounce transient Qualcomm input_boost / touch-boost on scaling_min_freq when user left min at floor
@@ -1555,11 +1750,31 @@ public final class TuningController {
                     continue;
                 }
             }
+
+            // Probe once if only scaling_min_freq is clamped higher by a kernel PM_QOS / PerfHAL floor
+            if (!liveMaxDiff && !liveGovDiff && liveMinDiff && liveMin > wantMin && liveMin <= wantMax) {
+                if (qosMinFloorKhz[i] == liveMin) {
+                    continue;
+                }
+                writeSysfs(ci.policyPath + "/scaling_min_freq", String.valueOf(wantMin));
+                int afterMin = SysfsReader.parseIntSafe(SysfsReader.readSmallFile(ci.policyPath + "/scaling_min_freq"), liveMin);
+                if (isKernelQosMinFloor(wantMin, wantMax, liveMin, afterMin)) {
+                    qosMinFloorKhz[i] = liveMin;
+                    minFreqDriftTicks[i] = 0;
+                    continue;
+                }
+                qosMinFloorKhz[i] = 0;
+                minFreqDriftTicks[i] = 0;
+                overrideCount++;
+                overridden = true;
+                continue;
+            }
+
             minFreqDriftTicks[i] = 0;
             overrideCount++;
             overridden = true;
             writeCpuFreqSafe(ci.policyPath, wantMin, wantMax);
-            if (!t.governor.isEmpty()) writeSysfs(ci.policyPath + "/scaling_governor", t.governor);
+            if (liveGovDiff) writeSysfs(ci.policyPath + "/scaling_governor", t.governor);
         }
         if (caps.gpu.available && gpuTarget.locked) {
             long wantMaxHz = effectiveCruiseGpuMaxHz(caps);

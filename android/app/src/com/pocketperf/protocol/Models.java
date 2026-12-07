@@ -14,7 +14,7 @@ public final class Models {
     private Models() {}
 
     public static final int PROTOCOL_VERSION = 1;
-    public static final String DAEMON_VERSION = "0.0.2";
+    public static final String DAEMON_VERSION = "0.0.3";
     public static final int DEFAULT_PORT = 27183;
     public static final int DISCOVERY_UDP_PORT = 27184;
 
@@ -763,21 +763,27 @@ public final class Models {
     public static final class AppProfile {
         public String pkg = "";
         public String label = "";
+        public String preset = ""; // "" / "custom" | powersave | balanced | sweetspot | emulator | performance | max | stock
+        public String schedProfile = ""; // "" = follow preset/global | stock | prime_balanced | prime_aggressive
         public List<CpuClusterTarget> cpuTargets = new ArrayList<>();
         public GpuTarget gpuTarget = new GpuTarget();
-        public FanConfig fan = new FanConfig();
+        public FanConfig fan = new FanConfig(); // mode "inherit" = follow preset fan curve
         public AutoTdpConfig autoTdp = new AutoTdpConfig();
+        public ThermalControlConfig thermalControl = null; // optional per-game thermal override
 
         public Map<String, Object> toMap() {
             Map<String, Object> m = JsonUtil.obj();
             m.put("pkg", pkg);
             m.put("label", label);
+            if (preset != null && !preset.isEmpty()) m.put("preset", preset);
+            if (schedProfile != null && !schedProfile.isEmpty()) m.put("schedProfile", schedProfile);
             List<Object> cl = new ArrayList<>();
             for (CpuClusterTarget c : cpuTargets) cl.add(c.toMap());
             m.put("cpuTargets", cl);
             m.put("gpuTarget", gpuTarget.toMap());
             m.put("fan", fan.toMap());
             m.put("autoTdp", autoTdp.toMap());
+            if (thermalControl != null) m.put("thermalControl", thermalControl.toMap());
             return m;
         }
 
@@ -786,6 +792,8 @@ public final class Models {
             if (m == null) return p;
             p.pkg = JsonUtil.str(m, "pkg", "");
             p.label = JsonUtil.str(m, "label", p.pkg);
+            p.preset = JsonUtil.str(m, "preset", "");
+            p.schedProfile = JsonUtil.str(m, "schedProfile", "");
             List<Object> cl = JsonUtil.list(m, "cpuTargets");
             if (cl != null) {
                 for (Object o : cl) {
@@ -797,8 +805,18 @@ public final class Models {
                 }
             }
             p.gpuTarget = GpuTarget.fromMap(JsonUtil.map(m, "gpuTarget"));
-            p.fan = FanConfig.fromMap(JsonUtil.map(m, "fan"));
+            Map<String, Object> fanMap = JsonUtil.map(m, "fan");
+            if (fanMap != null) {
+                p.fan = FanConfig.fromMap(fanMap);
+            } else {
+                p.fan = new FanConfig();
+                p.fan.mode = "inherit";
+            }
             p.autoTdp = AutoTdpConfig.fromMap(JsonUtil.map(m, "autoTdp"));
+            Map<String, Object> tcMap = JsonUtil.map(m, "thermalControl");
+            if (tcMap != null) {
+                p.thermalControl = ThermalControlConfig.fromMap(tcMap);
+            }
             return p;
         }
     }

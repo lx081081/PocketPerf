@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private TelemetrySample? _lastSample;
     private bool _chartPaused;
     private bool _suppressUiEvents;
+    private volatile bool _closing;
 
     private sealed class ClusterUiRow
     {
@@ -59,6 +60,7 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            _closing = true;
             _lan.Dispose();
             _conn.Dispose();
         };
@@ -106,18 +108,18 @@ public partial class MainWindow : Window
 
     private void WireEvents()
     {
-        _lan.DevicesChanged += list => Dispatcher.Invoke(() =>
+        _lan.DevicesChanged += list => PostUi(() =>
         {
             LanFoundList.ItemsSource = list;
         });
-        _lan.StatusChanged += text => Dispatcher.Invoke(() =>
+        _lan.StatusChanged += text => PostUi(() =>
         {
             LanScanHintText.Text = text;
         });
 
-        _conn.TelemetryReceived += sample => Dispatcher.Invoke(() => OnTelemetry(sample));
-        _conn.StateUpdated += state => Dispatcher.Invoke(() => ApplyDaemonStateToUi(state));
-        _conn.Disconnected += reason => Dispatcher.Invoke(() => OnDisconnected(reason));
+        _conn.TelemetryReceived += sample => PostUi(() => OnTelemetry(sample));
+        _conn.StateUpdated += state => PostUi(() => ApplyDaemonStateToUi(state));
+        _conn.Disconnected += reason => PostUi(() => OnDisconnected(reason));
 
         FanCurve.CurveCommitted += async pts =>
         {
@@ -127,6 +129,15 @@ public partial class MainWindow : Window
             _suppressUiEvents = false;
             await PushFanConfigAsync("curve", (int)FanManualSlider.Value, pts);
         };
+    }
+
+    private void PostUi(Action action)
+    {
+        if (_closing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_closing) action();
+        });
     }
 
     private void SetLog(string msg) => BottomLogText.Text = $"[{DateTime.Now:HH:mm:ss}] {msg}";
@@ -1020,13 +1031,46 @@ public partial class MainWindow : Window
             return;
         }
         var label = string.IsNullOrWhiteSpace(ProfileLabelBox.Text) ? pkg : ProfileLabelBox.Text.Trim();
-        await _conn.SendRpcAsync(new Dictionary<string, object?>
+        var preset = (ProfilePresetCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "custom";
+        int targetFps = int.TryParse((ProfileFpsCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString(), out var tf) ? tf : 0;
+
+        var payload = new Dictionary<string, object?>
         {
             ["type"] = "save_profile",
             ["pkg"] = pkg,
-            ["label"] = label
-        });
-        SetLog($"已将当前调频/风扇/Auto-TDP 保存为 [{label}] 专属配置");
+            ["label"] = label,
+            ["preset"] = preset
+        };
+        if (preset != "custom")
+        {
+            payload["fan"] = new Dictionary<string, object?> { ["mode"] = "inherit" };
+            payload["autoTdp"] = new Dictionary<string, object?>
+            {
+                ["enabled"] = targetFps > 0,
+                ["targetFps"] = targetFps > 0 ? targetFps : 60,
+                ["aggressiveness"] = "balanced"
+            };
+        }
+        await _conn.SendRpcAsync(payload);
+        SetLog($"已为 [{label}] 保存专属方案（档位：{preset}" + (targetFps > 0 ? $" · 稳帧 {targetFps}FPS" : "") + "）");
+    }
+
+    private void ProfilesListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ProfilesListBox.SelectedItem is AppProfile ap)
+        {
+            ProfilePkgBox.Text = ap.Pkg;
+            ProfileLabelBox.Text = ap.Label;
+            SelectComboByTag(ProfilePresetCombo, string.IsNullOrWhiteSpace(ap.Preset) ? "custom" : ap.Preset);
+            SelectComboByTag(ProfileFpsCombo, ap.AutoTdp.Enabled ? ap.AutoTdp.TargetFps.ToString(CultureInfo.InvariantCulture) : "0");
+        }
+    }
+
+    private async void BtnApplyProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_conn.IsConnected || ProfilesListBox.SelectedItem is not AppProfile ap) return;
+        await _conn.SendRpcAsync(new Dictionary<string, object?> { ["type"] = "apply_profile", ["pkg"] = ap.Pkg });
+        SetLog($"已立即试运行方案：{ap.Label}");
     }
 
     private async void BtnDeleteProfile_Click(object sender, RoutedEventArgs e)

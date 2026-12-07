@@ -488,7 +488,7 @@ public final class OsdService extends Service implements DaemonClient.Listener {
     public void onDestroy() {
         super.onDestroy();
         isRunning = false;
-        client.disconnect();
+        client.shutdown();
         if (wm != null && rootBox != null) {
             try { wm.removeView(rootBox); } catch (Exception ignored) {}
         }

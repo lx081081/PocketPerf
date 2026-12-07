@@ -39,7 +39,11 @@ public final class DaemonClient {
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService writeExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService writeExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PocketPerf-ClientWrite");
+        t.setDaemon(true);
+        return t;
+    });
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final AtomicInteger connGen = new AtomicInteger(0);
     private final Map<Integer, RpcCallback> pending = new ConcurrentHashMap<>();
@@ -161,17 +165,22 @@ public final class DaemonClient {
     }
 
     private void sendRaw(Map<String, Object> payload) {
+        if (writeExec.isShutdown()) return;
         String json = JsonUtil.stringify(payload);
-        writeExec.execute(() -> {
-            try {
-                BufferedWriter bw = writer;
-                if (bw != null) {
-                    bw.write(json);
-                    bw.write('\n');
-                    bw.flush();
+        try {
+            writeExec.execute(() -> {
+                try {
+                    BufferedWriter bw = writer;
+                    if (bw != null) {
+                        bw.write(json);
+                        bw.write('\n');
+                        bw.flush();
+                    }
+                } catch (Exception ignored) {
+                    closeSocket();
                 }
-            } catch (Exception ignored) {}
-        });
+            });
+        } catch (Exception ignored) {}
     }
 
     public void applyPreset(String preset) {
@@ -299,11 +308,33 @@ public final class DaemonClient {
         sendRpc(m, null);
     }
 
+    public void saveProfile(Models.AppProfile profile, boolean applyNow) {
+        if (profile == null || profile.pkg == null || profile.pkg.isEmpty()) return;
+        Map<String, Object> m = profile.toMap();
+        m.put("type", "save_profile");
+        if (applyNow) m.put("applyNow", true);
+        sendRpc(m, null);
+    }
+
+    public void applyProfile(String pkg) {
+        Map<String, Object> m = JsonUtil.obj();
+        m.put("type", "apply_profile");
+        m.put("pkg", pkg);
+        sendRpc(m, null);
+    }
+
     public void deleteProfile(String pkg) {
         Map<String, Object> m = JsonUtil.obj();
         m.put("type", "delete_profile");
         m.put("pkg", pkg);
         sendRpc(m, null);
+    }
+
+    public void deleteSession(String sessionId, RpcCallback cb) {
+        Map<String, Object> m = JsonUtil.obj();
+        m.put("type", "delete_session");
+        m.put("sessionId", sessionId);
+        sendRpc(m, cb);
     }
 
     public void listSessions(RpcCallback cb) {
@@ -316,6 +347,7 @@ public final class DaemonClient {
         // Ignore stale disconnect callbacks from superseded socket generations
         if (connGen.get() != gen) return;
         connected = false;
+        pending.clear();
         closeSocket();
         Listener l = listener;
         if (l != null) {
@@ -334,7 +366,13 @@ public final class DaemonClient {
         connGen.incrementAndGet();
         mainHandler.removeCallbacks(reconnectTask);
         connected = false;
+        pending.clear();
         closeSocket();
+    }
+
+    public void shutdown() {
+        disconnect();
+        writeExec.shutdownNow();
     }
 
     private void closeSocket() {

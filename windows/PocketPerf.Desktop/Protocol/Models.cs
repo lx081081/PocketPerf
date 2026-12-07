@@ -193,19 +193,37 @@ public sealed class AppProfile
 {
     [JsonPropertyName("pkg")] public string Pkg { get; set; } = "";
     [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("preset")] public string Preset { get; set; } = "";
+    [JsonPropertyName("schedProfile")] public string SchedProfile { get; set; } = "";
     [JsonPropertyName("cpuTargets")] public List<CpuClusterTarget> CpuTargets { get; set; } = new();
     [JsonPropertyName("gpuTarget")] public GpuTarget GpuTarget { get; set; } = new();
     [JsonPropertyName("fan")] public FanConfig Fan { get; set; } = new();
     [JsonPropertyName("autoTdp")] public AutoTdpConfig AutoTdp { get; set; } = new();
+    [JsonPropertyName("thermalControl")] public ThermalControlConfig? ThermalControl { get; set; }
 
     public string SummaryText
     {
         get
         {
-            var tdp = AutoTdp.Enabled ? $"Auto-TDP {AutoTdp.TargetFps}fps ({AutoTdp.Aggressiveness})" : "手动锁频";
-            var gpu = GpuTarget.MaxHz > 0 ? $"GPU≤{GpuTarget.MaxHz / 1_000_000}MHz" : "";
-            var fanStr = $"风扇:{Fan.Mode}";
-            return $"{tdp}  ·  {gpu}  ·  {fanStr}";
+            string presetLabel = (Preset ?? "").ToLowerInvariant() switch
+            {
+                "powersave" => "省电静音",
+                "balanced" => "均衡续航",
+                "sweetspot" => "长玩推荐 ★",
+                "emulator" => "模拟器专调",
+                "performance" => "高帧性能",
+                "max" => "极速满血",
+                "stock" => "恢复原厂",
+                _ => GpuTarget.MaxHz > 0 ? $"自定义 (GPU≤{GpuTarget.MaxHz / 1_000_000}MHz)" : "自定义微调"
+            };
+            var tdp = AutoTdp.Enabled ? $"智能稳帧 {AutoTdp.TargetFps}fps" : "关闭稳帧";
+            string fanStr = string.Equals(Fan.Mode, "inherit", StringComparison.OrdinalIgnoreCase)
+                ? "风扇:随模式"
+                : $"风扇:{Fan.Mode}";
+            int tempC = ThermalControl?.CruiseSocTempC ?? AutoTdp.MaxTempC;
+            double pwrW = ThermalControl?.CruiseMaxPowerW ?? AutoTdp.MaxPowerW;
+            string capStr = tempC > 40 ? $" · {tempC}°C/{(pwrW > 0.1 ? $"{pwrW:0.#}W" : "不限")}" : "";
+            return $"{presetLabel}  ·  {tdp}  ·  {fanStr}{capStr}";
         }
     }
 }

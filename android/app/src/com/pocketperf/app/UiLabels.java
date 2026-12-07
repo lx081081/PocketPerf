@@ -88,6 +88,45 @@ public final class UiLabels {
         return "当前为自定义微调 · 如果不确定怎么选，直接点上方「长玩推荐 ★」即可一键配好。";
     }
 
+    public static String formatPresetTitle(String key) {
+        PresetMeta pm = findPreset(key);
+        if (pm != null) return pm.title;
+        if ("custom".equalsIgnoreCase(key) || "profile".equalsIgnoreCase(key)) return "自定义微调";
+        return "跟随全局";
+    }
+
+    public static String formatPresetShort(String key) {
+        PresetMeta pm = findPreset(key);
+        if (pm != null) return pm.shortTitle;
+        if ("custom".equalsIgnoreCase(key) || "profile".equalsIgnoreCase(key)) return "自定义";
+        return "全局";
+    }
+
+    public static int defaultTempForPreset(String key) {
+        if (key == null) return 88;
+        switch (key.toLowerCase()) {
+            case "powersave": return 78;
+            case "balanced": return 84;
+            case "performance":
+            case "max": return 92;
+            default: return 88;
+        }
+    }
+
+    public static double defaultPowerForPreset(String key) {
+        if (key == null) return 17.5;
+        switch (key.toLowerCase()) {
+            case "powersave": return 9.0;
+            case "balanced": return 12.5;
+            case "sweetspot": return 17.5;
+            case "emulator": return 16.0;
+            case "performance": return 19.5;
+            case "max":
+            case "stock": return 0.0;
+            default: return 17.5;
+        }
+    }
+
     public static String formatBackendShort(String backend, boolean canControl) {
         if (!canControl) return "仅查看模式";
         if ("xsu".equalsIgnoreCase(backend) || "pserver".equalsIgnoreCase(backend)) {

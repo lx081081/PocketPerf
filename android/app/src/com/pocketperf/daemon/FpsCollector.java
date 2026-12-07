@@ -20,9 +20,10 @@ public final class FpsCollector {
 
     private static final long PENDING_FENCE_NS = Long.MAX_VALUE;
     private static final Pattern RESUMED_PKG_PATTERN =
-            Pattern.compile("u\\d+\\s+([a-zA-Z0-9._]+)/[^\\s}]+");
+            Pattern.compile("u\\d+\\s+([a-zA-Z0-9._]+)/([^\\s}]+)");
 
     private String currentPkg = "";
+    private String currentActivity = "";
     private String currentLayer = "";
     private long lastPkgScanMs = 0L;
     private int consecutiveEmptyPolls = 0;
@@ -54,14 +55,17 @@ public final class FpsCollector {
         boolean needPkg = (nowMs - lastPkgScanMs) >= 1500 || currentLayer.isEmpty() || consecutiveEmptyPolls >= 3;
         if (needPkg) {
             lastPkgScanMs = nowMs;
-            String fg = detectForegroundPackage();
-            if (!fg.isEmpty() && !fg.equals(currentPkg)) {
+            String[] fgInfo = detectForegroundComponent();
+            String fg = fgInfo[0];
+            String fgAct = fgInfo[1];
+            if (!fg.isEmpty() && (!fg.equals(currentPkg) || (!fgAct.isEmpty() && !fgAct.equals(currentActivity)))) {
                 currentPkg = fg;
+                currentActivity = fgAct;
                 currentLayer = "";
                 resetFrameState();
             }
             if (currentLayer.isEmpty() || consecutiveEmptyPolls >= 3) {
-                String resolved = resolveActiveLayer(currentPkg);
+                String resolved = resolveActiveLayer(currentPkg, currentActivity);
                 if (!resolved.equals(currentLayer)) {
                     currentLayer = resolved;
                     resetFrameState();
@@ -263,10 +267,21 @@ public final class FpsCollector {
      * Parses `dumpsys SurfaceFlinger --list` for Android 11-15 bare lines and Android 16 RequestedLayerState lines.
      */
     public static String pickBestLayerFromList(String sfListOutput, String pkg) {
+        return pickBestLayerFromList(sfListOutput, pkg, "");
+    }
+
+    public static String pickBestLayerFromList(String sfListOutput, String pkg, String activityShort) {
         if (sfListOutput == null || sfListOutput.isEmpty()) return "";
         String bestBlast = "";
         String bestSurfaceView = "";
+        String bestActBufferWindow = "";
+        int bestActBufferId = -1;
+        String bestPkgBufferWindow = "";
+        int bestPkgBufferId = -1;
         String bestWindow = "";
+
+        String pkgSlash = (pkg != null && !pkg.isEmpty()) ? (pkg + "/") : "";
+        String actFilter = (activityShort != null) ? activityShort.trim() : "";
 
         for (String rawLine : sfListOutput.split("\\r?\\n")) {
             String name = extractLayerName(rawLine);
@@ -274,6 +289,8 @@ public final class FpsCollector {
             if (name.startsWith("Background for ") || name.startsWith("Bounds for ")
                     || name.contains("ActivityRecordInputSink")
                     || name.startsWith("ActivityRecord{")
+                    || name.startsWith("Surface(name=")
+                    || name.contains("animation-leash")
                     || name.startsWith("Splash Screen ")
                     || name.startsWith("PocketPerf")) {
                 continue;
@@ -285,13 +302,37 @@ public final class FpsCollector {
                 bestBlast = name;
             } else if (name.contains("SurfaceView[")) {
                 if (bestSurfaceView.isEmpty()) bestSurfaceView = name;
+            } else if (!pkgSlash.isEmpty() && name.startsWith(pkgSlash)) {
+                // Direct BufferStateLayer (e.g. Vulkan NativeActivity without leading hex WindowState hash)
+                int id = extractLayerNumericId(name);
+                if (!actFilter.isEmpty() && name.contains(actFilter)) {
+                    if (bestActBufferWindow.isEmpty() || id >= bestActBufferId) {
+                        bestActBufferWindow = name;
+                        bestActBufferId = id;
+                    }
+                } else if (bestPkgBufferWindow.isEmpty() || id >= bestPkgBufferId) {
+                    bestPkgBufferWindow = name;
+                    bestPkgBufferId = id;
+                }
             } else if (name.contains("/")) {
-                bestWindow = name;
+                if (!actFilter.isEmpty() && name.contains(actFilter)) {
+                    bestWindow = name;
+                } else if (bestWindow.isEmpty()) {
+                    bestWindow = name;
+                }
             }
         }
         if (!bestBlast.isEmpty()) return bestBlast;
         if (!bestSurfaceView.isEmpty()) return bestSurfaceView;
+        if (!bestActBufferWindow.isEmpty()) return bestActBufferWindow;
+        if (!bestPkgBufferWindow.isEmpty()) return bestPkgBufferWindow;
         return bestWindow;
+    }
+
+    private static int extractLayerNumericId(String name) {
+        int hash = name.lastIndexOf('#');
+        if (hash < 0 || hash + 1 >= name.length()) return 0;
+        return SysfsReader.parseIntSafe(name.substring(hash + 1), 0);
     }
 
     public static String extractLayerName(String rawLine) {
@@ -311,27 +352,33 @@ public final class FpsCollector {
         return s;
     }
 
-    private String detectForegroundPackage() {
+    private String[] detectForegroundComponent() {
         String out = SysfsReader.execQuick(
                 "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 3", 600);
         Matcher m = RESUMED_PKG_PATTERN.matcher(out);
         if (m.find()) {
-            return m.group(1);
+            return new String[] { m.group(1), shortActivityName(m.group(2)) };
         }
         String win = SysfsReader.execQuick("dumpsys window displays | grep -m 1 mCurrentFocus", 600);
         Matcher m2 = RESUMED_PKG_PATTERN.matcher(win);
         if (m2.find()) {
-            return m2.group(1);
+            return new String[] { m2.group(1), shortActivityName(m2.group(2)) };
         }
-        return "";
+        return new String[] { "", "" };
     }
 
-    private String resolveActiveLayer(String pkg) {
+    private static String shortActivityName(String comp) {
+        if (comp == null) return "";
+        int dot = comp.lastIndexOf('.');
+        return (dot >= 0 && dot + 1 < comp.length()) ? comp.substring(dot + 1) : comp;
+    }
+
+    private String resolveActiveLayer(String pkg, String activityShort) {
         String sfList = SysfsReader.execQuick("dumpsys SurfaceFlinger --list", 900);
-        String chosen = pickBestLayerFromList(sfList, pkg);
+        String chosen = pickBestLayerFromList(sfList, pkg, activityShort);
         if (chosen.isEmpty() && pkg != null && !pkg.isEmpty()) {
             // Fallback: any active BLAST SurfaceView if game runs under child package name
-            chosen = pickBestLayerFromList(sfList, "");
+            chosen = pickBestLayerFromList(sfList, "", "");
         }
         return chosen;
     }
